@@ -130,7 +130,10 @@ type DeleteBearerEvent struct {
 	Sequence         uint32
 	Peer             string
 	EBIs             []uint8
-	IsHandover       bool // true when Cause = Access changed from Non-3GPP to 3GPP (10) or Reactivation Requested (8)
+	// LinkedEBI is the Linked EPS Bearer ID (top-level EBI IE, instance 0) when the
+	// PGW deletes the whole PDN connection; 0 when the request listed bearers instead.
+	LinkedEBI  uint8
+	IsHandover bool // true when Cause = Access changed from Non-3GPP to 3GPP (10) or Reactivation Requested (8)
 }
 
 type UpdateBearerEvent struct {
@@ -1171,20 +1174,12 @@ func (c *Client) handleDeleteBearerRequest(ctx context.Context, req message, pee
 	if result.PGWControlTEID != 0 {
 		teid = result.PGWControlTEID
 	}
-	var children []ie
-	children = append(children, ie{Type: ieCause, Payload: []byte{result.Cause, 0}})
-	for _, ebi := range event.EBIs {
-		children = append(children, ebiValueIE(ebi))
-	}
 	resp := message{
 		Type:     msgDeleteBearerResp,
 		TEID:     teid,
 		HasTEID:  true,
 		Sequence: req.Sequence,
-		Payload: encodeIEs(
-			ie{Type: ieCause, Payload: []byte{result.Cause, 0}},
-			ie{Type: ieBearerContext, Payload: encodeIEs(children...)},
-		),
+		Payload:  deleteBearerResponsePayload(event, result.Cause),
 	}
 	c.sendBearerResponse(peer, resp)
 	c.log.Info("PGW Delete Bearer Request handled",
@@ -1522,6 +1517,27 @@ func hasInvalidBearerContextEBI(contexts []CreateBearerContext) bool {
 	return false
 }
 
+// deleteBearerResponsePayload follows TS 29.274 Table 7.2.10.2-1: a response to a
+// request that carried the Linked EPS Bearer ID returns that LBI (the whole PDN
+// connection is deleted); a response to a request that listed EPS Bearer IDs
+// returns one Bearer Context (EBI + Cause) per bearer.
+// EasyCore fix: the upstream code always sent a single Bearer Context holding
+// every EBI and no LBI, so the PGW treated the deletion of a default bearer as
+// a dedicated one.
+func deleteBearerResponsePayload(event DeleteBearerEvent, cause uint8) []byte {
+	ies := []ie{{Type: ieCause, Payload: []byte{cause, 0}}}
+	if event.LinkedEBI != 0 {
+		return encodeIEs(append(ies, ebiValueIE(event.LinkedEBI))...)
+	}
+	for _, ebi := range event.EBIs {
+		ies = append(ies, ie{Type: ieBearerContext, Payload: encodeIEs(
+			ebiValueIE(ebi),
+			ie{Type: ieCause, Payload: []byte{cause, 0}},
+		)})
+	}
+	return encodeIEs(ies...)
+}
+
 func parseDeleteBearerRequest(req message, peer *net.UDPAddr) (DeleteBearerEvent, error) {
 	ies, err := decodeIEs(req.Payload)
 	if err != nil {
@@ -1537,6 +1553,11 @@ func parseDeleteBearerRequest(req message, peer *net.UDPAddr) (DeleteBearerEvent
 		if e.Type == ieEBI {
 			if ebi, err := parseEBI(e.Payload); err == nil {
 				event.EBIs = append(event.EBIs, ebi)
+				// TS 29.274 Table 7.2.9.2-1: instance 0 is the Linked EPS Bearer ID,
+				// instance 1 the list of EPS Bearer IDs.
+				if e.Instance == 0 {
+					event.LinkedEBI = ebi
+				}
 			}
 		}
 		if e.Type != ieBearerContext {

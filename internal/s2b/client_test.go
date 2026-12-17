@@ -563,6 +563,74 @@ func TestParseDeleteBearerRequestMasksEBI(t *testing.T) {
 	}
 }
 
+// TestDeleteBearerResponseLinkedEBI: a Delete Bearer Request for the default
+// bearer carries the LBI (EBI IE, instance 0); the response must return it at
+// the top level and no Bearer Context (TS 29.274 Table 7.2.10.2-1).
+func TestDeleteBearerResponseLinkedEBI(t *testing.T) {
+	req := message{Type: msgDeleteBearerReq, TEID: 0x10, HasTEID: true, Sequence: 7,
+		Payload: encodeIEs(ie{Type: ieCause, Payload: []byte{causeAccessChangedTo3GPP, 0}}, ie{Type: ieEBI, Instance: 0, Payload: []byte{5}})}
+	event, err := parseDeleteBearerRequest(req, &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 2123})
+	if err != nil || event.LinkedEBI != 5 || !event.IsHandover {
+		t.Fatalf("event = %+v, err = %v", event, err)
+	}
+	ies, err := decodeIEs(deleteBearerResponsePayload(event, causeRequestAccepted))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var lbi, contexts int
+	for _, e := range ies {
+		switch e.Type {
+		case ieEBI:
+			if e.Instance != 0 || len(e.Payload) != 1 || e.Payload[0] != 5 {
+				t.Fatalf("LBI IE = %+v", e)
+			}
+			lbi++
+		case ieBearerContext:
+			contexts++
+		}
+	}
+	if lbi != 1 || contexts != 0 {
+		t.Fatalf("LBI IEs = %d, Bearer Contexts = %d; want 1 and 0", lbi, contexts)
+	}
+}
+
+// TestDeleteBearerResponseBearerContexts: a request listing EPS Bearer IDs
+// (instance 1) gets one Bearer Context with EBI and Cause per bearer, no LBI.
+func TestDeleteBearerResponseBearerContexts(t *testing.T) {
+	req := message{Type: msgDeleteBearerReq, TEID: 0x10, HasTEID: true, Sequence: 8,
+		Payload: encodeIEs(ie{Type: ieEBI, Instance: 1, Payload: []byte{6}}, ie{Type: ieEBI, Instance: 1, Payload: []byte{7}})}
+	event, err := parseDeleteBearerRequest(req, &net.UDPAddr{IP: net.ParseIP("192.0.2.1"), Port: 2123})
+	if err != nil || event.LinkedEBI != 0 || len(event.EBIs) != 2 {
+		t.Fatalf("event = %+v, err = %v", event, err)
+	}
+	ies, err := decodeIEs(deleteBearerResponsePayload(event, causeRequestAccepted))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got []uint8
+	for _, e := range ies {
+		if e.Type == ieEBI {
+			t.Fatalf("unexpected top-level EBI %+v", e)
+		}
+		if e.Type != ieBearerContext {
+			continue
+		}
+		children, err := decodeIEs(e.Payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		ebi, ok := findIEAnyInstance(children, ieEBI)
+		cause, okc := findIEAnyInstance(children, ieCause)
+		if !ok || !okc || cause.Payload[0] != causeRequestAccepted {
+			t.Fatalf("bearer context children = %+v", children)
+		}
+		got = append(got, ebi.Payload[0])
+	}
+	if len(got) != 2 || got[0] != 6 || got[1] != 7 {
+		t.Fatalf("bearer contexts EBIs = %v", got)
+	}
+}
+
 // TestCreateSessionPayloadHandoverIndication: a handover Create Session
 // Request carries the Indication IE with HI at TS 29.274 Figure 8.12-1
 // octet 5 bit 6. Golden bytes from the figure: IE header 4D 00 03 00
