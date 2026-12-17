@@ -22,7 +22,12 @@ type CreateSessionRequest struct {
 	APN          string
 	AMBRUplink   uint64
 	AMBRDownlink uint64
-	Handover     bool   // set Indication IE HI bit (VoLTE→VoWiFi handover, TS 29.274 §8.12)
+	Handover     bool // set Indication IE HI bit (VoLTE→VoWiFi handover, TS 29.274 §8.12)
+	// RequestedIP: on a handover, the address the UE asked to keep (its IKE
+	// CFG_REQUEST INTERNAL_IP4_ADDRESS). TS 29.274 §7.2.1: for a handover to
+	// untrusted non-3GPP access over S2b the ePDG sets the PAA from the
+	// address received from the UE, so the PGW keeps the PDN's address.
+	RequestedIP  net.IP
 	PGWControlIP net.IP // overrides the static pgw_gtpc peer when non-nil (DNS discovery)
 }
 
@@ -517,7 +522,7 @@ func (c *Client) createSessionPayload(req CreateSessionRequest, ulKbps, dlKbps, 
 		fteidIE(0, ifaceS2BePDGGTPC, localControl, localGTPC),
 		apnIE(req.APN),
 		uint8IE(ieSelectionMode, 0),
-		paaIPv4RequestIE(),
+		paaIPv4RequestIE(req.RequestedIP),
 		ambrIE(ulKbps, dlKbps),
 		bearer,
 		recoveryIE(0),

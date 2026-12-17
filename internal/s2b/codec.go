@@ -396,8 +396,14 @@ func fteidIE(instance, iface uint8, teid uint32, ip net.IP) ie {
 	return ie{Type: ieFTEID, Instance: instance, Payload: payload}
 }
 
-func paaIPv4RequestIE() ie {
-	return ie{Type: iePAA, Payload: []byte{pdnTypeIPv4, 0, 0, 0, 0}}
+// paaIPv4RequestIE builds the PAA of a Create Session Request: 0.0.0.0 for a
+// new PDN connection, or the UE's current address on a handover (ip non-nil).
+func paaIPv4RequestIE(ip net.IP) ie {
+	payload := []byte{pdnTypeIPv4, 0, 0, 0, 0}
+	if ip4 := ip.To4(); ip4 != nil {
+		copy(payload[1:], ip4)
+	}
+	return ie{Type: iePAA, Payload: payload}
 }
 
 func servingNetworkIE(mcc, mnc string) ie {

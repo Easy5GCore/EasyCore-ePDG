@@ -595,6 +595,7 @@ func (s *Server) handleAuthFinal(conn *net.UDPConn, remote *net.UDPAddr, sa *ike
 			AMBRUplink:   ambrUL,
 			AMBRDownlink: ambrDL,
 			Handover:     sa.handoverIP != nil,
+			RequestedIP:  sa.handoverIP,
 			PGWControlIP: pgwControlIP,
 		})
 		cancel()
