@@ -424,6 +424,13 @@ func (m *Manager) AddSession(ctx context.Context, sess *session.Session) error {
 		m.mu.Unlock()
 		return fail(stepInstallDefaultBearer, fmt.Errorf("local GTP-U RX TEID collision: %d", b.LocalRXTEID))
 	}
+	// EasyCore fix: never take over the PAA of another live session (its
+	// sessionsByPAA entry, host route and TC map entry). The IKE layer tears a
+	// stale holder down before this; if one is still here, fail loudly.
+	if holder := m.paaHolderLocked(paa, ds.ID); holder != nil {
+		m.mu.Unlock()
+		return fail(stepInstallDefaultBearer, fmt.Errorf("PAA %s is held by GTP-U session %s", paa, holder.ID))
+	}
 	m.sessionsByID[ds.ID] = ds
 	m.sessionsByPAA[paa.String()] = ds
 	m.bearersByLocalTEID[b.LocalRXTEID] = &BearerRef{SessionID: ds.ID, BearerEBI: b.EBI}
@@ -520,16 +527,19 @@ func (m *Manager) RemoveSession(ctx context.Context, sess *session.Session) erro
 			}
 			m.log.Info("GTP-U bearer removed", "session_id", sess.ID, "ebi", ebi)
 		}
-		if ds.PAA != nil {
+		// EasyCore fix: the PAA route, TC entry and PAA index belong to the
+		// session that holds the PAA; a session that lost it to a newer one
+		// must not delete the newer one's state.
+		if ds.PAA != nil && m.sessionsByPAA[ds.PAA.String()] == ds {
 			if m.tc != nil {
 				_ = m.tc.RemoveUESession(ds.PAA)
 				_ = m.removeBPFRoute(ds.PAA)
 			} else if m.bpf != nil {
 				_ = m.removeBPFRoute(ds.PAA)
 			}
+			delete(m.sessionsByPAA, ds.PAA.String())
 		}
 		paa = ds.PAA
-		delete(m.sessionsByPAA, ds.PAA.String())
 		delete(m.sessionsByID, sess.ID)
 	}
 	m.mu.Unlock()
@@ -910,10 +920,26 @@ func (m *Manager) addBPFRoute(paa net.IP) error {
 		Scope:     netlink.SCOPE_LINK,
 		Protocol:  rtprotEPDG,
 	}
-	if err := netlink.RouteAdd(route); err != nil {
+	// EasyCore fix: replace, not add. A leftover route for the same address
+	// (old tunnel not torn down) made RouteAdd fail with EEXIST. AddSession has
+	// already refused a PAA held by another live session, so what is replaced
+	// here is a leftover of ours.
+	if err := routeReplaceFn(route); err != nil {
 		return fmt.Errorf("addBPFRoute %s/32: %w", ip4, err)
 	}
 	m.log.Info("BPF downlink PAA host route added", "paa", ip4.String())
+	return nil
+}
+
+// routeReplaceFn is the netlink call behind addBPFRoute, replaceable in tests.
+var routeReplaceFn = netlink.RouteReplace
+
+// paaHolderLocked returns the session in the PAA index other than selfID, or
+// nil. Must be called with m.mu held.
+func (m *Manager) paaHolderLocked(paa net.IP, selfID string) *Session {
+	if other := m.sessionsByPAA[paa.String()]; other != nil && other.ID != selfID {
+		return other
+	}
 	return nil
 }
 
@@ -1363,7 +1389,8 @@ func (r *rollbackState) removeSessionState(sessionID, paa string) {
 		r.sessionStateRemoved = true
 	}
 	if paa != "" {
-		if _, ok := r.m.sessionsByPAA[paa]; ok {
+		// Only the entry that is ours (EasyCore fix).
+		if cur, ok := r.m.sessionsByPAA[paa]; ok && cur.ID == sessionID {
 			delete(r.m.sessionsByPAA, paa)
 			r.sessionStateRemoved = true
 		}

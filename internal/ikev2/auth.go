@@ -642,10 +642,16 @@ func (s *Server) handleAuthFinal(conn *net.UDPConn, remote *net.UDPAddr, sa *ike
 		}
 	}
 
+	// EasyCore fix: tear down any older SA of this UE (same IMSI+APN) and any
+	// SA still holding the assigned PAA before installing kernel state, so the
+	// new XFRM policies, PAA route and GTP-U session do not collide with it.
+	s.teardownStaleSessions(sa, paa)
+
 	// Generate ePDG's inbound ESP SPI.
 	var spiBytes [4]byte
 	if _, err := rand.Read(spiBytes[:]); err != nil {
 		s.log.Error("IKE_AUTH final: SPI gen failed", "err", err)
+		s.abortAuthFinal(sa)
 		return
 	}
 	sa.localESPSPI = binary.BigEndian.Uint32(spiBytes[:])
@@ -689,8 +695,10 @@ func (s *Server) handleAuthFinal(conn *net.UDPConn, remote *net.UDPAddr, sa *ike
 			s.log.Error("IKE_AUTH final: XFRM install failed",
 				"err", err, "imsi", sa.imsi, "remote", remote)
 			s.sendAuthNotify(conn, remote, sa, hdr.MessageID, message.AUTHENTICATION_FAILED, natt)
+			s.abortAuthFinal(sa)
 			return
 		}
+		sa.xfrmInstalled = true
 		s.log.Info("IKE_AUTH final: XFRM installed",
 			"inbound_spi", fmt.Sprintf("%08x", sa.localESPSPI),
 			"outbound_spi", fmt.Sprintf("%08x", sa.peerESPSPI),
@@ -721,6 +729,7 @@ func (s *Server) handleAuthFinal(conn *net.UDPConn, remote *net.UDPAddr, sa *ike
 					s.log.Error("IKE_AUTH final: GTP-U AddSession failed",
 						"err", err, "imsi", sa.imsi, "paa", paa)
 					s.sendAuthNotify(conn, remote, sa, hdr.MessageID, message.AUTHENTICATION_FAILED, natt)
+					s.abortAuthFinal(sa)
 					return
 				}
 				cancel2()
@@ -810,6 +819,18 @@ func (s *Server) handleAuthFinal(conn *net.UDPConn, remote *net.UDPAddr, sa *ike
 		"esp_spi_local", fmt.Sprintf("%08x", sa.localESPSPI),
 		"esp_spi_peer", fmt.Sprintf("%08x", sa.peerESPSPI),
 		"remote", remote)
+}
+
+// abortAuthFinal undoes a failed final IKE_AUTH round. The failure notify has
+// been sent; the IKE SA is dead (RFC 7296 §1.2), so everything installed or
+// created for it goes: the XFRM CHILD SA if it was installed (and only then),
+// the GTP-U session, the S2b session just created (a Delete Session for this
+// SA's own PDN connection) and the session table entry. Before this fix a
+// failed install left the XFRM state, the S2b session and the table entry
+// behind until DPD found the SA dead. Must be called with sa.mu held.
+func (s *Server) abortAuthFinal(sa *ikeSA) {
+	sa.state = ikeStateDeleting
+	s.fullTeardown(sa, "ike_auth_install_failed")
 }
 
 // ────────────────────────────────────────────────────────────────────────────

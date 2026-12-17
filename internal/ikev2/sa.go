@@ -57,6 +57,12 @@ type ikeSA struct {
 	createdAt time.Time
 	lastSeen  time.Time
 
+	// xfrmInstalled: this SA's CHILD SA states and policies are in the kernel
+	// (set after xfrm.InstallChildSA succeeds, cleared when removed). A SA
+	// whose install failed must not remove XFRM state: the policy selectors
+	// are rebuilt from the PAA and would hit another SA's policies. EasyCore fix.
+	xfrmInstalled bool
+
 	// DPD (Dead Peer Detection) state for ePDG-initiated probes.
 	ourMsgID  uint32    // counter for INFORMATIONAL requests we send (under mu)
 	dpdMsgID  uint32    // message ID of the outstanding probe (0 = none pending)

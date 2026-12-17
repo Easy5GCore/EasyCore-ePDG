@@ -10,9 +10,6 @@ package ikev2
 //     that is still outstanding (see sendNetworkIKEDelete).
 
 import (
-	"errors"
-	"os"
-
 	"github.com/free5gc/ike/message"
 
 	"vectorcore-epdg/internal/xfrm"
@@ -69,7 +66,7 @@ func (s *Server) ReleaseSessionByNetwork(sessionID, reason string) bool {
 			NATTDstPort: sa.remoteAddr.Port,
 			IfID:        xfrm.IfID,
 		}
-		if err := xfrm.RemoveChildSAStates(pending); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := xfrm.RemoveChildSAStates(pending); err != nil && !xfrm.IsNotFound(err) {
 			s.log.Warn("network release: remove pending CHILD SA states failed", "err", err, "imsi", sa.imsi)
 		}
 	}

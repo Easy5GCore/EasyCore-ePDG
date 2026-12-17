@@ -496,6 +496,8 @@ func (s *Server) handleIKESARekey(conn *net.UDPConn, remote *net.UDPAddr, sa *ik
 		espPropNum:  sa.espPropNum,
 		peerESPSPI:  sa.peerESPSPI,
 		localESPSPI: sa.localESPSPI,
+		// The CHILD SA moves to the new IKE SA with its kernel state (EasyCore fix).
+		xfrmInstalled: sa.xfrmInstalled,
 	}
 
 	s.storeSA(newIKESA)

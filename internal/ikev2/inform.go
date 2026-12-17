@@ -12,10 +12,8 @@ import (
 	"context"
 	"crypto/rand"
 	"encoding/binary"
-	"errors"
 	"fmt"
 	"net"
-	"os"
 	"time"
 
 	"vectorcore-epdg/internal/session"
@@ -144,7 +142,7 @@ func (s *Server) handleInformational(conn *net.UDPConn, remote *net.UDPAddr, pkt
 						NATTDstPort: sa.remoteAddr.Port,
 						IfID:        xfrm.IfID,
 					}
-					if err := xfrm.RemoveChildSAStates(oldParams); err != nil && !errors.Is(err, os.ErrNotExist) {
+					if err := xfrm.RemoveChildSAStates(oldParams); err != nil && !xfrm.IsNotFound(err) {
 						s.log.Warn("INFORMATIONAL: remove old CHILD SA states failed", "err", err, "imsi", sa.imsi)
 					}
 					// Promote the pending SA to current.
@@ -187,7 +185,7 @@ func (s *Server) handleInformational(conn *net.UDPConn, remote *net.UDPAddr, pkt
 					NATTDstPort: sa.remoteAddr.Port,
 					IfID:        xfrm.IfID,
 				}
-				if err := xfrm.RemoveChildSAStates(abortParams); err != nil && !errors.Is(err, os.ErrNotExist) {
+				if err := xfrm.RemoveChildSAStates(abortParams); err != nil && !xfrm.IsNotFound(err) {
 					s.log.Warn("INFORMATIONAL: remove pending CHILD SA states failed", "err", err, "imsi", sa.imsi)
 				}
 				sa.pendingESPProp = nil
@@ -210,6 +208,15 @@ func (s *Server) handleInformational(conn *net.UDPConn, remote *net.UDPAddr, pkt
 // XFRM SAs/policies, GTP-U session, S2b session, SWm session, session FSM, and IKE SA map entry.
 // Must be called with sa.mu held.
 func (s *Server) fullTeardown(sa *ikeSA, reason string) {
+	s.fullTeardownOpts(sa, reason, true)
+}
+
+// fullTeardownOpts is fullTeardown with control over the S2b Delete Session
+// Request. sendS2BDelete=false is for an SA replaced by a newer one for the
+// same UE: the PGW replaces the old session when the new Create Session for the
+// same IMSI+APN arrives, and a Delete Session for the old PDN connection could
+// be taken for the new one's (same PAA, same APN). EasyCore fix.
+func (s *Server) fullTeardownOpts(sa *ikeSA, reason string, sendS2BDelete bool) {
 	s.removeXFRMChildSA(sa)
 
 	// If a CHILD SA rekey was in progress, also remove the pending SA states.
@@ -225,7 +232,7 @@ func (s *Server) fullTeardown(sa *ikeSA, reason string) {
 			NATTDstPort: sa.remoteAddr.Port,
 			IfID:        xfrm.IfID,
 		}
-		if err := xfrm.RemoveChildSAStates(pendingParams); err != nil && !errors.Is(err, os.ErrNotExist) {
+		if err := xfrm.RemoveChildSAStates(pendingParams); err != nil && !xfrm.IsNotFound(err) {
 			s.log.Warn("fullTeardown: remove pending CHILD SA states failed", "err", err)
 		}
 	}
@@ -257,7 +264,7 @@ func (s *Server) fullTeardown(sa *ikeSA, reason string) {
 				cancel()
 			}
 
-			if s.s2b != nil && hasS2B && s2bCtx.PGWControlTEID != 0 && s2bCtx.EBI != 0 {
+			if sendS2BDelete && s.s2b != nil && hasS2B && s2bCtx.PGWControlTEID != 0 && s2bCtx.EBI != 0 {
 				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
 				if err := s.s2b.DeleteSession(ctx,
 					s2bCtx.PGWControlIP,
@@ -299,9 +306,10 @@ func (s *Server) fullTeardown(sa *ikeSA, reason string) {
 // removeXFRMChildSA removes XFRM SA and policy for the CHILD SA, if installed.
 // Safe to call multiple times (errors are logged but not fatal).
 func (s *Server) removeXFRMChildSA(sa *ikeSA) {
-	if sa.espProp == nil || sa.localIP == nil || sa.localESPSPI == 0 {
+	if sa.espProp == nil || sa.localIP == nil || sa.localESPSPI == 0 || !sa.xfrmInstalled {
 		return
 	}
+	sa.xfrmInstalled = false
 
 	var remoteTS *net.IPNet
 	// Try to reconstruct the remote TS from the session PAA.
@@ -348,7 +356,7 @@ func (s *Server) removeXFRMChildSA(sa *ikeSA) {
 		RemoteTS:     remoteTS,
 		IfID:         xfrm.IfID,
 	}
-	if err := xfrm.RemoveChildSA(params); err != nil && !errors.Is(err, os.ErrNotExist) {
+	if err := xfrm.RemoveChildSA(params); err != nil && !xfrm.IsNotFound(err) {
 		s.log.Warn("removeXFRMChildSA: xfrm remove failed", "err", err, "imsi", sa.imsi)
 	}
 }

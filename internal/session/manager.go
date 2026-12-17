@@ -90,6 +90,31 @@ func (m *Manager) FindSingleActiveByIMSIAPN(imsi, apn string) (*Session, bool) {
 	return found, found != nil
 }
 
+// FindStale returns the sessions other than exceptID that still hold PDN
+// connection state (an S2b session, or State Active) for the same IMSI+APN or
+// the same PAA. Used when a UE completes IKE_AUTH while its previous tunnel is
+// still up (it moved to another access without deleting the IKE SA). Sessions
+// already being cleaned up, and half-open ones with no S2b context, are not
+// returned. EasyCore fix.
+func (m *Manager) FindStale(exceptID, imsi, apn, paa string) []*Session {
+	var out []*Session
+	for _, sess := range m.Snapshot() {
+		if sess.ID == exceptID {
+			continue
+		}
+		sess.RLock()
+		holds := sess.State == StateActive || sess.S2B != nil
+		gone := sess.State == StateDeleted || sess.State == StateCleaningUp
+		sameUE := imsi != "" && sess.IMSI == imsi && (apn == "" || sess.APN == apn)
+		samePAA := paa != "" && sess.S2B != nil && sess.S2B.PAA == paa
+		sess.RUnlock()
+		if holds && !gone && (sameUE || samePAA) {
+			out = append(out, sess)
+		}
+	}
+	return out
+}
+
 func (m *Manager) FindByLocalControlTEID(teid uint32) *Session {
 	m.mu.Lock()
 	defer m.mu.Unlock()

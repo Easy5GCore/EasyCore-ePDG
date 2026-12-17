@@ -4,9 +4,12 @@ package xfrm
 // Called after IKE_AUTH CHILD SA establishment to install ESP SAs in the kernel.
 
 import (
+	"errors"
 	"fmt"
 	"net"
+	"os"
 	"sync"
+	"syscall"
 
 	"github.com/vishvananda/netlink"
 )
@@ -83,28 +86,112 @@ func installChildSA(p ChildSAParams, inReplay, outReplay *netlink.XfrmReplayStat
 
 	inPol, fwdPol, outPol := buildPolicies(p, localIP, remoteIP)
 
-	if err := netlink.XfrmPolicyAdd(inPol); err != nil {
+	// EasyCore fix: refuse to touch policies another live CHILD SA of this
+	// process owns; anything else already in the kernel for this selector is a
+	// leftover and is replaced below instead of failing with EEXIST.
+	polKey := policyKey(p)
+	if err := claimPolicies(polKey, p.InboundSPI); err != nil {
 		_ = netlink.XfrmStateDel(inbound)
 		_ = netlink.XfrmStateDel(outbound)
 		unmarkInbound(p.InboundSPI)
+		return err
+	}
+
+	if err := addOrReplacePolicy(inPol); err != nil {
+		_ = netlink.XfrmStateDel(inbound)
+		_ = netlink.XfrmStateDel(outbound)
+		unmarkInbound(p.InboundSPI)
+		releasePolicies(polKey)
 		return fmt.Errorf("xfrm: add inbound policy: %w", err)
 	}
-	if err := netlink.XfrmPolicyAdd(fwdPol); err != nil {
+	if err := addOrReplacePolicy(fwdPol); err != nil {
 		_ = netlink.XfrmPolicyDel(inPol)
 		_ = netlink.XfrmStateDel(inbound)
 		_ = netlink.XfrmStateDel(outbound)
 		unmarkInbound(p.InboundSPI)
+		releasePolicies(polKey)
 		return fmt.Errorf("xfrm: add uplink forward policy: %w", err)
 	}
-	if err := netlink.XfrmPolicyAdd(outPol); err != nil {
+	if err := addOrReplacePolicy(outPol); err != nil {
 		_ = netlink.XfrmPolicyDel(fwdPol)
 		_ = netlink.XfrmPolicyDel(inPol)
 		_ = netlink.XfrmStateDel(inbound)
 		_ = netlink.XfrmStateDel(outbound)
 		unmarkInbound(p.InboundSPI)
+		releasePolicies(polKey)
 		return fmt.Errorf("xfrm: add outbound policy: %w", err)
 	}
 	return nil
+}
+
+// EasyCore fix. The kernel keys a policy on selector, direction and if_id, so
+// two CHILD SAs for the same inner address (a UE that moved LTE/5G -> Wi-Fi
+// without deleting its old IKE SA, which keeps the address) collide: the second
+// install failed with EEXIST and the UE lost IMS. The IKE layer now tears the
+// old SA down first; this is the second line of defence.
+//
+// policyOwners records which inbound SPI installed the policies for a selector.
+// A different owner still registered means a live SA holds them: never replace
+// those. No owner means whatever the kernel holds is a leftover (crash, failed
+// teardown) and may be replaced.
+var (
+	policyOwnersMu sync.Mutex
+	policyOwners   = make(map[string]uint32)
+
+	// Netlink calls, replaceable in tests.
+	policyAddFn    = netlink.XfrmPolicyAdd
+	policyUpdateFn = netlink.XfrmPolicyUpdate
+)
+
+// ErrPolicyInUse reports that the policies for a selector belong to another live CHILD SA.
+var ErrPolicyInUse = errors.New("xfrm: policies for this address belong to another live CHILD SA")
+
+func policyKey(p ChildSAParams) string {
+	return fmt.Sprintf("%d|%s", p.IfID, p.RemoteTS)
+}
+
+func claimPolicies(key string, spi uint32) error {
+	policyOwnersMu.Lock()
+	defer policyOwnersMu.Unlock()
+	if owner, ok := policyOwners[key]; ok && owner != spi {
+		return fmt.Errorf("%w (selector %s, owner spi=%08x)", ErrPolicyInUse, key, owner)
+	}
+	policyOwners[key] = spi
+	return nil
+}
+
+func releasePolicies(key string) {
+	policyOwnersMu.Lock()
+	delete(policyOwners, key)
+	policyOwnersMu.Unlock()
+}
+
+// releasePoliciesOwnedBy drops every claim made by spi, for removals whose
+// selector could not be rebuilt (PAA unknown).
+func releasePoliciesOwnedBy(spi uint32) {
+	policyOwnersMu.Lock()
+	for k, o := range policyOwners {
+		if o == spi {
+			delete(policyOwners, k)
+		}
+	}
+	policyOwnersMu.Unlock()
+}
+
+// addOrReplacePolicy adds a policy; a leftover with the same selector
+// (EEXIST) is replaced in place (NLM_F_REPLACE).
+func addOrReplacePolicy(pol *netlink.XfrmPolicy) error {
+	err := policyAddFn(pol)
+	if errors.Is(err, syscall.EEXIST) {
+		return policyUpdateFn(pol)
+	}
+	return err
+}
+
+// IsNotFound reports whether a netlink delete failed because the object is
+// already gone: ENOENT for policies, ESRCH ("no such process") for states.
+func IsNotFound(err error) bool {
+	return errors.Is(err, os.ErrNotExist) || errors.Is(err, syscall.ESRCH)
 }
 
 // ESPStats aggregates kernel ESP SA counters across all CHILD SAs this ePDG
@@ -203,6 +290,8 @@ func RemoveChildSA(p ChildSAParams) error {
 	save(netlink.XfrmStateDel(outbound))
 	save(netlink.XfrmStateDel(inbound))
 	unmarkInbound(p.InboundSPI)
+	releasePolicies(policyKey(p))
+	releasePoliciesOwnedBy(p.InboundSPI)
 	return firstErr
 }
 
