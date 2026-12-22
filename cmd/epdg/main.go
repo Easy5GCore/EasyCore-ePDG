@@ -111,6 +111,15 @@ func main() {
 	}
 
 	s2bClient := s2b.NewClient(*cfg, log.Logger)
+	if cfg.GTP.RestartCounterFile != "" {
+		rc, err := s2b.NextRestartCounter(cfg.GTP.RestartCounterFile)
+		if err != nil {
+			log.Error("GTPv2-C Restart Counter could not be saved; running with the new value", "file", cfg.GTP.RestartCounterFile, "restart_counter", rc, "error", err)
+		} else {
+			log.Info("GTPv2-C Restart Counter", "file", cfg.GTP.RestartCounterFile, "restart_counter", rc)
+		}
+		s2bClient.SetRestartCounter(rc)
+	}
 	s2bClient.SetCreateBearerHandler(func(ctx context.Context, event s2b.CreateBearerEvent) s2b.CreateBearerResult {
 		return handlePGWCreateBearer(ctx, manager, gtpuManager, log.Logger, event, cfg.GTP.LocalGTPU)
 	})

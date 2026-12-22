@@ -80,3 +80,19 @@ func TestShutdownReleaseSessions(t *testing.T) {
 		t.Fatal("release_sessions: false not applied")
 	}
 }
+
+func TestRestartCounterFileDefaultsEmptyAndParses(t *testing.T) {
+	cfg, err := Load("../../config/epdg.yaml")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.GTP.RestartCounterFile != "" {
+		t.Fatalf("default RestartCounterFile = %q", cfg.GTP.RestartCounterFile)
+	}
+	if err := setValue(cfg, "gtp", "restart_counter_file", "/var/lib/epdg/restart-counter"); err != nil {
+		t.Fatalf("set: %v", err)
+	}
+	if cfg.GTP.RestartCounterFile != "/var/lib/epdg/restart-counter" {
+		t.Fatalf("RestartCounterFile = %q", cfg.GTP.RestartCounterFile)
+	}
+}

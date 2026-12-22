@@ -133,6 +133,11 @@ type GTPConfig struct {
 	// §20.1); values below 60 are raised to 60. 0 disables the echo. After
 	// itskimffs/vectorcore-ePDG commit f2d09bf.
 	EchoIntervalSeconds int
+	// RestartCounterFile: state file holding the GTPv2-C Restart Counter
+	// (decimal 0-255). At start it is read, incremented modulo 256 and written
+	// back; the result goes in every Recovery IE on S2b (TS 29.274 §8.5), so a
+	// peer sees a restart. Empty keeps the counter at 0.
+	RestartCounterFile string
 }
 
 type BPFConfig struct {
@@ -316,6 +321,8 @@ func setValue(cfg *Config, section, key, value string) error {
 			return setUint32(value, &cfg.GTP.MaxSequence, section, key)
 		case "echo_interval_seconds":
 			return setInt(value, &cfg.GTP.EchoIntervalSeconds, section, key)
+		case "restart_counter_file":
+			cfg.GTP.RestartCounterFile = value
 		}
 	case "apn":
 		switch key {

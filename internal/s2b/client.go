@@ -206,6 +206,10 @@ type Client struct {
 	localControl atomic.Uint32
 	localUser    atomic.Uint32
 
+	// restartCounter is the Restart Counter sent in every Recovery IE
+	// (TS 29.274 §8.5). 0 until SetRestartCounter.
+	restartCounter atomic.Uint32
+
 	mu                  sync.Mutex
 	pending             map[uint32]pendingTxn
 	sessionPeers        map[uint32]net.IP // localControlTEID -> trusted PGW control-plane IP (TS 29.274 §4.1/4.2 tunnel identification)
@@ -239,6 +243,10 @@ func NewClient(cfg config.Config, log *slog.Logger) *Client {
 	c.localUser.Store(randUint32())
 	return c
 }
+
+// SetRestartCounter sets the Restart Counter carried in the Recovery IE of
+// every GTPv2-C message this client sends.
+func (c *Client) SetRestartCounter(v uint8) { c.restartCounter.Store(uint32(v)) }
 
 func (c *Client) SetDeleteSessionHandler(handler func(context.Context, DeleteSessionEvent)) {
 	c.mu.Lock()
@@ -410,7 +418,7 @@ func (c *Client) Echo(ctx context.Context) (uint8, error) {
 	resp, err := c.transaction(ctx, message{
 		Type:     msgEchoRequest,
 		Sequence: c.seq.next(),
-		Payload:  recoveryIE(0).encode(),
+		Payload:  recoveryIE(uint8(c.restartCounter.Load())).encode(),
 	}, msgEchoResponse)
 	if err != nil {
 		return 0, err
@@ -431,7 +439,7 @@ func (c *Client) EchoTo(ctx context.Context, pgwControlIP net.IP) (uint8, bool, 
 	resp, err := c.transactionTo(ctx, message{
 		Type:     msgEchoRequest,
 		Sequence: c.seq.next(),
-		Payload:  recoveryIE(0).encode(),
+		Payload:  recoveryIE(uint8(c.restartCounter.Load())).encode(),
 	}, msgEchoResponse, c.pgwPeer(pgwControlIP))
 	if err != nil {
 		return 0, false, err
@@ -528,7 +536,7 @@ func (c *Client) createSessionPayload(req CreateSessionRequest, ulKbps, dlKbps, 
 		paaIPv4RequestIE(req.RequestedIP),
 		ambrIE(ulKbps, dlKbps),
 		bearer,
-		recoveryIE(0),
+		recoveryIE(uint8(c.restartCounter.Load())),
 	}
 	if req.Handover {
 		// TS 29.274 §8.12, Figure 8.12-1: HI is octet 5 bit 6 (see
@@ -962,7 +970,7 @@ func (c *Client) handleEchoRequest(req message, peer *net.UDPAddr) {
 		Type:     msgEchoResponse,
 		HasTEID:  req.HasTEID,
 		Sequence: req.Sequence,
-		Payload:  recoveryIE(0).encode(),
+		Payload:  recoveryIE(uint8(c.restartCounter.Load())).encode(),
 	}
 	encoded, err := resp.encode()
 	if err != nil {
@@ -1339,7 +1347,7 @@ func (c *Client) createBearerResponseMessage(req message, result CreateBearerRes
 		payloadIEs = append(payloadIEs, ie{Type: ieBearerContext, Instance: 0, Payload: encodeIEs(children...)})
 	}
 	// Recovery IE is standard in GTPv2-C responses (TS 29.274 Table 7.2.4-1).
-	payloadIEs = append(payloadIEs, recoveryIE(0))
+	payloadIEs = append(payloadIEs, recoveryIE(uint8(c.restartCounter.Load())))
 	// TS 29.274 §6.1.1: response TEID = PGW's control TEID so StarOS routes
 	// the message to the right session. The CBR request carried ePDG's local TEID
 	// in the header; the response must address the PGW's TEID instead.

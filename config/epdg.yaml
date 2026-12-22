@@ -64,6 +64,10 @@ gtp:
   # A changed Restart Counter means the PGW restarted: its PDN connections are released and the
   # UEs get IKE Delete (TS 23.007 §17B.1A.1). 0 disables.
   echo_interval_seconds: 60
+  # State file for the GTPv2-C Restart Counter (decimal 0-255). At start it is incremented
+  # (modulo 256) and written back, and sent in every Recovery IE on S2b (TS 29.274 §8.5), so the
+  # PGW can drop sessions held by the previous instance. Empty: the counter stays 0.
+  # restart_counter_file: /var/lib/epdg/restart-counter
 
 pgw_discovery:
   # dns_enabled: false enables per-attach PGW discovery via DNS S-NAPTR (3GPP TS 29.303).
