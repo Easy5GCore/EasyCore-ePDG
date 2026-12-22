@@ -61,7 +61,7 @@ Changes from upstream (each with tests):
 | Release a PDN connection on a GTP-U Error Indication from its PGW (`gtp.release_on_error_indication`, default on) | After a core failover the phones reconnect at once instead of at the next echo |
 | Sessions set up without a Recovery IE record the PGW's newest counter | No false release of sessions made after a core failover |
 | Tear down a stale IKE SA when a UE returns to Wi-Fi with its address | A phone that comes back from LTE gets a working tunnel |
-| Answer a default bearer's Delete Bearer Request with its LBI | The PGW accepts the answer (Wi-Fi to LTE handover) |
+| Answer a default bearer's Delete Bearer Request with its LBI (TS 29.274 Table 7.2.10.2-1) | The PGW no longer takes the deletion of the whole PDN connection for a dedicated bearer's |
 | Request the UE's address in the PAA on a handover to Wi-Fi | The phone keeps its IMS address across the handover |
 
 ## Related Components
