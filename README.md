@@ -1,5 +1,9 @@
 # VectorCore ePDG
 
+> **EasyCore-ePDG** is the ePDG of the [EasyCore](https://github.com/Easy5GCore) stack: a fork of
+> [vectorcore-mobile/vectorcore-ePDG](https://github.com/vectorcore-mobile/vectorcore-ePDG) with the fixes the
+> stack needs. See [EasyCore fork](#easycore-fork) below; the rest of this README is upstream's.
+
 VectorCore ePDG is a production-grade Evolved Packet Data Gateway written in Go. It implements the full VoWiFi control plane and BPF datapath as a single self-contained binary. 
 
 ## What It Does
@@ -40,6 +44,25 @@ VectorCore ePDG
 - **Read-only administrative API** — Huma-based HTTP API (`/api/v1`) for connected subscribers, IKE/IPsec/S2b session detail, and BPF dataplane statistics; OpenAPI spec and an interactive docs UI (Stoplight Elements) at `/docs`. Disabled by default; see [docs/API.md](docs/API.md)
 - **3GPP compliant** — Implements TS 23.402, TS 24.302, TS 29.273, TS 29.274, TS 29.303, TS 33.402
 
+
+## EasyCore fork
+
+EasyCore deploys as one cluster, high availability first: the [EasyOpen5GS](https://github.com/Easy5GCore/EasyOpen5GS)
+packet core, [EasyIMS](https://github.com/Easy5GCore/EasyIMS) and this ePDG, each as an active/standby pair. The ePDG
+pair is run by `easycore-ha` from [EasyCore-HA](https://github.com/Easy5GCore/EasyCore-HA) (`packaging/epdg`): the
+ePDG and its AAA run only on the active node, on floating /32s announced into OSPF, and a failover moves them.
+A single ePDG works as well; the stack's guides cover both.
+
+Changes from upstream (each with tests):
+
+| Change | Why |
+|---|---|
+| Real GTPv2-C Restart Counter (`gtp.restart_counter_file`) | The PGW sees a restart after a failover and drops the old instance's sessions |
+| Release a PDN connection on a GTP-U Error Indication from its PGW (`gtp.release_on_error_indication`, default on) | After a core failover the phones reconnect at once instead of at the next echo |
+| Sessions set up without a Recovery IE record the PGW's newest counter | No false release of sessions made after a core failover |
+| Tear down a stale IKE SA when a UE returns to Wi-Fi with its address | A phone that comes back from LTE gets a working tunnel |
+| Answer a default bearer's Delete Bearer Request with its LBI | The PGW accepts the answer (Wi-Fi to LTE handover) |
+| Request the UE's address in the PAA on a handover to Wi-Fi | The phone keeps its IMS address across the handover |
 
 ## Related Components
 
