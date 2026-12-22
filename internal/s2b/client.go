@@ -42,9 +42,12 @@ type CreateSessionResult struct {
 	// requested QCI. After itskimffs/vectorcore-ePDG commit 381f1ee.
 	QCI         uint8
 	PGWRecovery uint8
-	// PGWRecoveryPresent: the Create Session Response carried a Recovery IE,
-	// so PGWRecovery is the PGW's Restart Counter (TS 29.274 §7.2.2: a PGW
-	// only includes it on first contact with a peer).
+	// PGWRecoveryPresent: PGWRecovery is the Restart Counter of the PGW this
+	// session was set up with: from the Recovery IE of the Create Session
+	// Response (TS 29.274 §7.2.2: a PGW only includes it on first contact
+	// with a peer) or, when there was none, the newest counter known for that
+	// PGW from earlier responses and Echo Responses. False when none is
+	// known yet.
 	PGWRecoveryPresent bool
 	PGWControlIP       net.IP
 	PGWUserIP          net.IP
@@ -210,6 +213,10 @@ type Client struct {
 	// (TS 29.274 §8.5). 0 until SetRestartCounter.
 	restartCounter atomic.Uint32
 
+	// pgwRecovery is the newest Restart Counter seen from each PGW control
+	// address (Echo Responses and Create Session Responses), guarded by mu.
+	pgwRecovery map[string]uint8
+
 	mu                  sync.Mutex
 	pending             map[uint32]pendingTxn
 	sessionPeers        map[uint32]net.IP // localControlTEID -> trusted PGW control-plane IP (TS 29.274 §4.1/4.2 tunnel identification)
@@ -238,6 +245,7 @@ func NewClient(cfg config.Config, log *slog.Logger) *Client {
 		pending:           make(map[uint32]pendingTxn),
 		sessionPeers:      make(map[uint32]net.IP),
 		createBearerCache: make(map[string]createBearerResponseCacheEntry),
+		pgwRecovery:       make(map[string]uint8),
 	}
 	c.localControl.Store(randUint32())
 	c.localUser.Store(randUint32())
@@ -427,7 +435,32 @@ func (c *Client) Echo(ctx context.Context) (uint8, error) {
 	if err != nil {
 		return 0, err
 	}
-	return parseRecovery(ies), nil
+	r, ok := parseRecoveryPresent(ies)
+	if ok && c.peer != nil {
+		c.notePGWRecovery(c.peer.IP, r)
+	}
+	return r, nil
+}
+
+// notePGWRecovery records the newest Restart Counter seen from a PGW.
+func (c *Client) notePGWRecovery(pgw net.IP, r uint8) {
+	if ip4 := pgw.To4(); ip4 != nil {
+		c.mu.Lock()
+		c.pgwRecovery[ip4.String()] = r
+		c.mu.Unlock()
+	}
+}
+
+// pgwRecoveryFor returns the newest Restart Counter seen from a PGW.
+func (c *Client) pgwRecoveryFor(pgw net.IP) (uint8, bool) {
+	ip4 := pgw.To4()
+	if ip4 == nil {
+		return 0, false
+	}
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	r, ok := c.pgwRecovery[ip4.String()]
+	return r, ok
 }
 
 // EchoTo sends an Echo Request to the PGW at pgwControlIP (the static
@@ -449,6 +482,9 @@ func (c *Client) EchoTo(ctx context.Context, pgwControlIP net.IP) (uint8, bool, 
 		return 0, false, err
 	}
 	r, ok := parseRecoveryPresent(ies)
+	if ok {
+		c.notePGWRecovery(c.pgwPeer(pgwControlIP).IP, r)
+	}
 	return r, ok, nil
 }
 
@@ -616,6 +652,16 @@ func (c *Client) parseCreateSessionResponse(resp message, localControl, localUse
 	}
 	if result.PGWUserIP == nil {
 		return nil, fmt.Errorf("S2b Create Session Response missing PGW GTP-U IP in bearer context F-TEID")
+	}
+	// A PGW sends the Recovery IE in its first Create Session Response after
+	// a restart, not in every one (TS 29.274 §7.2.2). Record the counter of
+	// this response; a response without one inherits the newest counter known
+	// for this PGW, so the session is not mistaken for one of the previous
+	// instance at the next Echo (cmd/epdg staleSessions).
+	if result.PGWRecoveryPresent {
+		c.notePGWRecovery(result.PGWControlIP, result.PGWRecovery)
+	} else if r, ok := c.pgwRecoveryFor(result.PGWControlIP); ok {
+		result.PGWRecovery, result.PGWRecoveryPresent = r, true
 	}
 	return result, nil
 }

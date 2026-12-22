@@ -693,3 +693,52 @@ func TestPGWPeer(t *testing.T) {
 		t.Fatalf("ip: %v, want 10.0.0.1:2123", p)
 	}
 }
+
+// A Create Session Response without a Recovery IE records the newest counter
+// known for that PGW: from an earlier response or an Echo Response.
+func TestCreateSessionResponseInheritsNewestPGWRecovery(t *testing.T) {
+	c := NewClient(testConfig(), slog.Default())
+	pgw := net.ParseIP("192.0.2.1")
+	build := func(withRecovery bool, r uint8) message {
+		ies := []ie{
+			{Type: ieCause, Payload: []byte{causeRequestAccepted, 0}},
+			{Type: iePAA, Payload: []byte{pdnTypeIPv4, 198, 51, 100, 9}},
+			fteidIE(1, ifaceS2BPGWGTPC, 0x11111111, pgw),
+		}
+		if withRecovery {
+			ies = append(ies, recoveryIE(r))
+		}
+		ies = append(ies, ie{Type: ieBearerContext, Payload: encodeIEs(
+			ie{Type: ieCause, Payload: []byte{causeRequestAccepted, 0}},
+			uint8IE(ieEBI, 5),
+			fteidIE(2, ifaceS2BPGWGTPU, 0x22222222, pgw),
+		)})
+		return message{Type: msgCreateSessionResp, TEID: 1, HasTEID: true, Sequence: 1, Payload: encodeIEs(ies...)}
+	}
+	parse := func(m message) *CreateSessionResult {
+		t.Helper()
+		res, err := c.parseCreateSessionResponse(m, 1, 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return res
+	}
+
+	// Nothing known yet: stays absent.
+	if res := parse(build(false, 0)); res.PGWRecoveryPresent {
+		t.Fatalf("recovery present with nothing known: %+v", res)
+	}
+	// First response after the failover carries the new counter.
+	if res := parse(build(true, 4)); !res.PGWRecoveryPresent || res.PGWRecovery != 4 {
+		t.Fatalf("first: %+v", res)
+	}
+	// The next one has none and inherits it.
+	if res := parse(build(false, 0)); !res.PGWRecoveryPresent || res.PGWRecovery != 4 {
+		t.Fatalf("second: %+v", res)
+	}
+	// An Echo Response with a newer counter is picked up as well.
+	c.notePGWRecovery(pgw, 5)
+	if res := parse(build(false, 0)); !res.PGWRecoveryPresent || res.PGWRecovery != 5 {
+		t.Fatalf("after echo: %+v", res)
+	}
+}

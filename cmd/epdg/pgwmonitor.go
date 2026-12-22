@@ -32,9 +32,11 @@ const pgwMonitorTick = 5 * time.Second
 // the SWu tunnels (IKE Delete to the UE), TS 23.007 §17B.1A.1, so the UEs set
 // up new ones at once instead of at their next DPD.
 //
-// A session whose Create Session Response had a Recovery IE is compared with
-// that value; a session without one with the value from the PGW's previous
-// Echo Response. A path failure (no Echo Response) alone releases nothing: the
+// Each session records, at creation, the newest Restart Counter known for its
+// PGW (s2b.Client: the Recovery IE of its Create Session Response, else the
+// latest counter from earlier responses and Echo Responses) and is compared
+// with that value. Only a session created before any counter was known for
+// its PGW is compared with the value from the PGW's previous Echo Response. A path failure (no Echo Response) alone releases nothing: the
 // counter is compared when the PGW answers again.
 type pgwMonitor struct {
 	interval time.Duration
@@ -170,9 +172,9 @@ func (m *pgwMonitor) handleEcho(ctx context.Context, key string, p *pgwPeer, lis
 }
 
 // staleSessions returns the sessions the PGW has lost, given its Restart
-// Counter now: a session with a counter from its Create Session Response is
-// stale when that differs; one without, when the counter from the previous
-// Echo Response (known) differs.
+// Counter now: a session with a recorded counter is stale when that differs;
+// one without, when the counter from the previous Echo Response (known)
+// differs.
 func staleSessions(list []pgwSession, known bool, prev, now uint8) []pgwSession {
 	var stale []pgwSession
 	for _, ps := range list {

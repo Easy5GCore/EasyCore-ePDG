@@ -195,3 +195,21 @@ func TestPGWMonitorEchoesInParallel(t *testing.T) {
 	close(block)
 	<-done
 }
+
+// The core fails over: sessions from before carry the old counter. The first
+// session on the new core has the new counter in its Create Session Response;
+// a second one has no Recovery IE and records the newest counter known for
+// its PGW (s2b.Client). The next echo with the new counter releases only the
+// sessions from before the failover.
+func TestPGWMonitorFailoverKeepsSessionsWithoutRecoveryIE(t *testing.T) {
+	h := newHarness(
+		testSession("before1", "192.0.2.1", 3, true),
+		testSession("before2", "192.0.2.1", 3, true),
+		testSession("first", "192.0.2.1", 4, true),
+		testSession("second", "192.0.2.1", 4, true), // no Recovery IE in its response, counter inherited
+	)
+	h.setReply("192.0.2.1", echoReply{recovery: 4, present: true})
+	if r, _ := h.tick(0); len(r) != 2 || r[0] != "before1" || r[1] != "before2" {
+		t.Fatalf("released %v, want [before1 before2]", r)
+	}
+}
