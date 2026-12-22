@@ -82,6 +82,11 @@ type Manager struct {
 
 	eiLimiter errorIndicationLimiter
 
+	// Inbound Error Indications (see errorindication_rx.go).
+	eiMu      sync.Mutex
+	eiHandler ErrorIndicationHandler
+	eiSeen    map[string]time.Time // session ID -> last Error Indication acted on
+
 	bpf *BPFDataplane
 	tc  *TCDataplane
 
@@ -744,6 +749,10 @@ func (m *Manager) handleDownlink(pkt []byte, peer *net.UDPAddr) {
 	}
 	if parsed.MessageType == gtpuMsgEchoResp {
 		m.handleEchoResponse(peer)
+		return
+	}
+	if parsed.MessageType == gtpuMsgErrorIndication {
+		m.handleErrorIndication(parsed.Payload, peer)
 		return
 	}
 	if parsed.MessageType == gtpuMsgTPDU {

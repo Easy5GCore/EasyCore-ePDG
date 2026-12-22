@@ -68,6 +68,10 @@ gtp:
   # (modulo 256) and written back, and sent in every Recovery IE on S2b (TS 29.274 §8.5), so the
   # PGW can drop sessions held by the previous instance. Empty: the counter stays 0.
   # restart_counter_file: /var/lib/epdg/restart-counter
+  # A GTP-U Error Indication from the PGW for a TEID of a live session (TS 29.281 §7.3.1) means
+  # the PGW lost that PDN connection: release it (IKE Delete to the UE, SWm STR), as for a PGW
+  # restart. false only logs it.
+  release_on_error_indication: true
 
 pgw_discovery:
   # dns_enabled: false enables per-attach PGW discovery via DNS S-NAPTR (3GPP TS 29.303).

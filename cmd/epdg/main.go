@@ -175,16 +175,32 @@ func main() {
 	// PGW restart detection: Echo each PGW with sessions and release the PDN
 	// connections of one whose Restart Counter changed (TS 23.007 §17B.1A.1,
 	// §18). After itskimffs/vectorcore-ePDG commit f2d09bf.
+	// releasePGWLost releases a PDN connection the PGW no longer has: used by
+	// PGW restart detection and by GTP-U Error Indications.
+	releasePGWLost := func(ctx context.Context, sess *session.Session, why string) {
+		sess.RLock()
+		imsi, swmSessionID := sess.IMSI, sess.SWMSessionID
+		sess.RUnlock()
+		log.Info("PGW lost the PDN connection: releasing it", "reason", why, "session_id", sess.ID, "imsi", imsi)
+		releaseByNetwork(ctx, sess, swmSessionID, manager, gtpuManager, s2bClient, swmClient, log.Logger, releaseIKE, false, why, why)
+	}
 	if cfg.GTP.EchoIntervalSeconds > 0 {
 		monitor := newPGWMonitor(time.Duration(cfg.GTP.EchoIntervalSeconds)*time.Second, s2bClient.EchoTo, manager.Snapshot,
 			func(ctx context.Context, sess *session.Session) {
-				sess.RLock()
-				imsi, swmSessionID := sess.IMSI, sess.SWMSessionID
-				sess.RUnlock()
-				log.Info("PGW restart: releasing PDN connection", "session_id", sess.ID, "imsi", imsi)
-				releaseByNetwork(ctx, sess, swmSessionID, manager, gtpuManager, s2bClient, swmClient, log.Logger, releaseIKE, false, "pgw_restart", "pgw_restart")
+				releasePGWLost(ctx, sess, "pgw_restart")
 			}, log.Logger)
 		go monitor.run(ctx)
+	}
+	// A GTP-U Error Indication from the PGW for a live session's TEID (TS
+	// 29.281 §7.3.1) releases that PDN connection through the same path.
+	if cfg.GTP.ReleaseOnErrorIndication {
+		gtpuManager.SetErrorIndicationHandler(func(sessionID string, ebi uint8, teid uint32) {
+			sess := manager.Get(sessionID)
+			if sess == nil {
+				return
+			}
+			releasePGWLost(ctx, sess, "gtpu_error_indication")
+		})
 	}
 
 	var apiSrv *api.Server

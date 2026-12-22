@@ -274,6 +274,7 @@ The config file uses a simple `section: / key: value` format. An annotated examp
 | `max_sequence` | | GTPv2-C sequence cap. Set `8388607` for Cisco StarOS (StarOS defect: rejects sequences with bit 23 set) |
 | `echo_interval_seconds` | `60` | GTPv2-C Echo Request to each PGW with sessions (minimum 60, TS 23.007 §20.1). A Restart Counter that differs from the one the sessions were set up with means the PGW restarted: its PDN connections are released, the UEs get IKE Delete and SWm STR is sent, no Delete Session goes to the PGW (TS 23.007 §17B.1A.1). `0` disables |
 | `restart_counter_file` | empty | State file for the GTPv2-C Restart Counter (decimal 0-255). At start the ePDG reads it (missing or unreadable counts as 0), adds 1 modulo 256, writes it back durably and sends that value in every S2b Recovery IE (TS 29.274 §8.5), so the PGW drops sessions of the previous instance. An HA controller may write a higher value before start; the +1 applies to it. Empty keeps the counter at 0. GTP-U Echo is unchanged |
+| `release_on_error_indication` | `true` | A GTP-U Error Indication from the PGW for the TEID of a live session (TS 29.281 §7.3.1) releases that PDN connection like a PGW restart does (IKE Delete to the UE, SWm STR, no Delete Session to the PGW). Only accepted from the session's PGW GTP-U address; repeated Error Indications for one session within 30 s trigger one release. `false` only logs them |
 
 ### `pgw_discovery` — DNS-based PGW discovery (3GPP TS 29.303)
 

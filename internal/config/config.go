@@ -138,6 +138,10 @@ type GTPConfig struct {
 	// back; the result goes in every Recovery IE on S2b (TS 29.274 §8.5), so a
 	// peer sees a restart. Empty keeps the counter at 0.
 	RestartCounterFile string
+	// ReleaseOnErrorIndication: a GTP-U Error Indication from the PGW for a
+	// TEID of a live session (TS 29.281 §7.3.1: the PGW has no context for it)
+	// releases that PDN connection like a PGW restart does. Default true.
+	ReleaseOnErrorIndication bool
 }
 
 type BPFConfig struct {
@@ -323,6 +327,8 @@ func setValue(cfg *Config, section, key, value string) error {
 			return setInt(value, &cfg.GTP.EchoIntervalSeconds, section, key)
 		case "restart_counter_file":
 			cfg.GTP.RestartCounterFile = value
+		case "release_on_error_indication":
+			return setBool(value, &cfg.GTP.ReleaseOnErrorIndication, section, key)
 		}
 	case "apn":
 		switch key {
@@ -408,11 +414,12 @@ func Default() *Config {
 			WatchdogTimeoutSeconds:  10,
 		},
 		GTP: GTPConfig{
-			LocalPort:           GTPUPort,
-			MTU:                 1400,
-			ValidateOuterPeer:   true,
-			StrictPeerCheck:     true,
-			EchoIntervalSeconds: 60,
+			LocalPort:                GTPUPort,
+			MTU:                      1400,
+			ValidateOuterPeer:        true,
+			StrictPeerCheck:          true,
+			EchoIntervalSeconds:      60,
+			ReleaseOnErrorIndication: true,
 			BPF: BPFConfig{
 				XDPAttachMode: "generic",
 				MapMaxEntries: 4096,

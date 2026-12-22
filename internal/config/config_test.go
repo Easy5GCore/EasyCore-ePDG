@@ -96,3 +96,19 @@ func TestRestartCounterFileDefaultsEmptyAndParses(t *testing.T) {
 		t.Fatalf("RestartCounterFile = %q", cfg.GTP.RestartCounterFile)
 	}
 }
+
+func TestReleaseOnErrorIndicationDefaultsTrue(t *testing.T) {
+	cfg, err := Load("../../config/epdg.yaml")
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if !cfg.GTP.ReleaseOnErrorIndication {
+		t.Fatal("ReleaseOnErrorIndication = false, want true")
+	}
+	if err := setValue(cfg, "gtp", "release_on_error_indication", "false"); err != nil || cfg.GTP.ReleaseOnErrorIndication {
+		t.Fatalf("set false: %v %v", err, cfg.GTP.ReleaseOnErrorIndication)
+	}
+	if !Default().GTP.ReleaseOnErrorIndication {
+		t.Fatal("Default() ReleaseOnErrorIndication = false")
+	}
+}
