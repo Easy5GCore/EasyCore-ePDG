@@ -53,6 +53,32 @@ pair is run by `easycore-ha` from [EasyCore-HA](https://github.com/Easy5GCore/Ea
 ePDG and its AAA run only on the active node, on floating /32s announced into OSPF, and a failover moves them.
 A single ePDG works as well; the stack's guides cover both.
 
+### Architecture
+
+The cluster is eight hosts on one routed network, with [EasyDNS](https://github.com/Easy5GCore/EasyDNS) as the fourth
+pair. Every EasyCore repository shows the same two HA diagrams.
+
+**HA, L3 logical.** Every service is a /32 on a dummy interface, announced over OSPF, and the /32s float on the active
+node of each pair. Phones reach the ePDG `10.0.52.30` from Wi-Fi, and the ePDG reaches the core over S2b, SWx and S6b.
+
+![HA L3 logical: four active/standby pairs, OSPF for every service /32](docs/images/architecture/ha-l3-logical.png)
+
+**HA, L3 physical.** Every host has a management NIC and a transit NIC.
+
+![HA L3 physical: eight hosts, each with a management NIC and a transit NIC](docs/images/architecture/ha-l3-physical.png)
+
+**Standalone.** A single ePDG host. The rest of the stack is drawn as external boxes. The ePDG host network is always
+routed (L3): its /32s sit on a dummy interface and are announced over OSPF, so there is no L2 layout. Select an image
+to see it at full size.
+
+| Logical | Physical |
+|---|---|
+| ![ePDG standalone L3 logical](docs/images/architecture/standalone-l3-logical.png)<br>**L3 logical** | ![ePDG standalone L3 physical](docs/images/architecture/standalone-l3-physical.png)<br>**L3 physical** |
+
+The diagrams are generated and checked in
+[EasyOpen5GS](https://github.com/Easy5GCore/EasyOpen5GS/blob/main/docs/diagrams/README.md). The full design is in its
+[reference architecture guide](https://github.com/Easy5GCore/EasyOpen5GS/blob/main/docs/guides/reference-architecture.md).
+
 Changes from upstream (each with tests):
 
 | Change | Why |
