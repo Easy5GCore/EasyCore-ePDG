@@ -1,0 +1,157 @@
+# shellcheck shell=bash disable=SC2034
+# Shared by install.sh, network.sh, pair.sh and backup.sh (sourced, never run): the site file, the address
+# checks, and the one rule for writing a file: a target edited by hand is kept and the new version is written
+# next to it as <file>.new (the last installed version is under $PREFIX/.base).
+
+PROG=$(basename "$0")
+PREFIX=${PREFIX:-/opt/epdg}
+die() { echo "$PROG: $*" >&2; exit 1; }
+say() { echo "== $*"; }
+
+# --- the site file: KEY=VALUE lines, only the known keys (it is read, never executed)
+SITE_KEYS="EPDG_IP AAA_IP PGW_GTPC_IP MCC MNC XDP_IF XDP_MODE
+ NODE_NAME TRANSIT_IF TRANSIT_IP TRANSIT_PREFIX TRANSIT_GW TRANSIT_MTU OSPF_AREA OSPF_IMPORT_NETS OSPF_DENY_NETS
+ SERVICE_IPS_EXTRA NODE_LOOPBACK WIFI_ROUTES
+ NODE_ID MGMT_IP LINK_IP UPSTREAM_RID WG_PORT
+ PEER_NODE_NAME PEER_MGMT_IP PEER_TRANSIT_IP PEER_LOOPBACK PEER_LINK_IP PEER_WG_PUBLIC_KEY"
+read_site() { # read_site FILE
+	local k v line
+	for k in $SITE_KEYS; do printf -v "$k" '%s' ''; done
+	XDP_MODE=native TRANSIT_PREFIX=24 OSPF_AREA=0.0.0.0 WG_PORT=51820
+	while IFS= read -r line || [ -n "$line" ]; do
+		# split at the first "=": read with IFS="=" would drop the "=" a base64 value ends with
+		k=${line%%=*} v=''
+		[ "$k" = "$line" ] || v=${line#*=}
+		k=$(printf '%s' "$k" | tr -d '[:space:]')
+		case $k in '' | \#*) continue ;; esac
+		v=${v%%#*}
+		v=$(printf '%s' "$v" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/')
+		case " ${SITE_KEYS//$'\n'/ } " in
+		*" $k "*) printf -v "$k" '%s' "$v" ;;
+		*) die "unknown setting $k in $1" ;;
+		esac
+	done <"$1"
+}
+
+ipv4() {
+	[[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
+	local o
+	for o in "${BASH_REMATCH[@]:1}"; do [ "$((10#$o))" -le 255 ] || return 1; done
+}
+cidr4() { # a.b.c.d/n
+	[[ $1 =~ ^([0-9.]+)/([0-9]{1,2})$ ]] || return 1
+	local a=${BASH_REMATCH[1]} p=${BASH_REMATCH[2]}
+	ipv4 "$a" && [ "$((10#$p))" -le 32 ]
+}
+netof() { # netof IP PREFIX -> the network address in CIDR form
+	local a b c d m
+	IFS=. read -r a b c d <<<"$1"
+	m=$((0xFFFFFFFF << (32 - $2) & 0xFFFFFFFF))
+	local n=$(((a << 24 | b << 16 | c << 8 | d) & m))
+	printf '%d.%d.%d.%d/%d' $((n >> 24 & 255)) $((n >> 16 & 255)) $((n >> 8 & 255)) $((n & 255)) "$2"
+}
+need_set() { # need_set KEY...: each must be non-empty
+	local k
+	for k in "$@"; do [ -n "${!k}" ] || die "$k is not set in $SITE"; done
+}
+need_ipv4() {
+	local k
+	for k in "$@"; do ipv4 "${!k}" || die "$k in $SITE is not an IPv4 address: '${!k}'"; done
+}
+
+# --- the kit's revision and image tags (install.sh builds them, backup.sh records them)
+git_() { git -c safe.directory="$ROOT" -C "$ROOT" "$@"; }
+kit_revs() {
+	REV=$(git_ rev-parse --short=12 HEAD 2>/dev/null) || die "run from a git checkout of EasyCore-ePDG"
+	[ -z "$(git_ status --porcelain --untracked-files=no)" ] || REV=$REV-dirty
+	AAA_PIN=$(sed -n 's/^pin=//p' "$D/aaa/upstream/UPSTREAM")
+	[[ $AAA_PIN =~ ^[0-9a-f]{40}$ ]] || die "deploy/aaa/upstream/UPSTREAM names no pin"
+	EPDG_IMAGE=easycore-epdg:$REV
+	AAA_IMAGE=easycore-epdg-aaa:${AAA_PIN:0:12}
+}
+
+# --- packages, installed the way install.sh installs Docker (needrestart must never restart docker or frr)
+apt_need() { # apt_need <command>:<package>...
+	local pkgs=() p
+	for p in "$@"; do command -v "${p%%:*}" >/dev/null || pkgs+=("${p#*:}"); done
+	[ ${#pkgs[@]} -gt 0 ] || return 0
+	command -v apt-get >/dev/null || die "install ${pkgs[*]} first"
+	say "installing ${pkgs[*]}"
+	apt-get update -q && NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${pkgs[@]}"
+}
+
+# --- writing files. FILES entries are "target|staged file|mode[|owner:group]"; staged files are under $ST.
+# The mode of operation is set by the script: DRY=1 changes nothing (report_files, print_files, out_files).
+CHANGED=0 KEPT=0 CHANGED_FILES=() KEPT_FILES=()
+put() { # put <target> <staged file> <mode> [owner:group]
+	local dst=$1 new=$ST/$2 mode=$3 own=${4:-} base=$PREFIX/.base$1 opt=()
+	[ -z "$own" ] || opt=(-o "${own%%:*}" -g "${own##*:}")
+	install -d -m 0755 "$(dirname "$dst")" "$(dirname "$base")"
+	if [ -e "$dst" ] && cmp -s "$new" "$dst"; then
+		install -m 0644 "$new" "$base"
+		rm -f "$dst.new"
+		return
+	fi
+	if [ -e "$dst" ] && ! { [ -e "$base" ] && cmp -s "$dst" "$base"; }; then
+		install -m "$mode" "${opt[@]}" "$new" "$dst.new"
+		echo "kept your edited $dst; the new version is $dst.new" >&2
+		KEPT=$((KEPT + 1))
+		KEPT_FILES+=("$dst")
+		return
+	fi
+	install -m "$mode" "${opt[@]}" "$new" "$dst"
+	install -m 0644 "$new" "$base"
+	rm -f "$dst.new"
+	CHANGED=$((CHANGED + 1))
+	CHANGED_FILES+=("$dst")
+	echo "wrote $dst"
+}
+put_all() {
+	local f dst src mode own
+	for f in "${FILES[@]}"; do
+		IFS='|' read -r dst src mode own <<<"$f"
+		put "$dst" "$src" "$mode" "$own"
+	done
+}
+changed() { # changed <glob>: was a target matching the glob written by put?
+	local f
+	for f in "${CHANGED_FILES[@]}"; do
+		# shellcheck disable=SC2254
+		case $f in $1) return 0 ;; esac
+	done
+	return 1
+}
+report_files() { # --dry-run: new / same / differs, with the diff
+	local f dst src
+	for f in "${FILES[@]}"; do
+		IFS='|' read -r dst src _ <<<"$f"
+		if [ ! -e "$dst" ]; then echo "new: $dst"
+		elif cmp -s "$ST/$src" "$dst"; then echo "same: $dst"
+		else echo "differs: $dst"; diff -u "$dst" "$ST/$src" | sed 's/^/  /' || true; fi
+	done
+}
+print_files() { # --print: every rendered file on standard output
+	local f dst src
+	for f in "${FILES[@]}"; do
+		IFS='|' read -r dst src _ <<<"$f"
+		echo "### $dst"
+		cat "$ST/$src"
+	done
+}
+out_files() { # --out DIR: every rendered file under DIR, at its target path
+	local f dst src
+	for f in "${FILES[@]}"; do
+		IFS='|' read -r dst src _ <<<"$f"
+		install -D -m 0644 "$ST/$src" "$1$dst"
+	done
+}
+
+gen_default_env() { # /etc/default/easycore-epdg, read by EasyCore-HA's epdg-aaa.service and epdg-main.service
+	cat <<EOF
+# /etc/default/easycore-epdg: read by EasyCore-HA's epdg-aaa.service and epdg-main.service, and copied to
+# the standby by the file sync (list it under sync.paths). Written by deploy/install.sh --ha.
+EPDG_PROJECT=${PROJECT:-epdg}
+EPDG_COMPOSE=$PREFIX/compose.yml
+EPDG_COMPOSE_HA=$PREFIX/compose.ha.yml
+EOF
+}

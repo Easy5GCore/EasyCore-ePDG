@@ -4,6 +4,7 @@
 # site file.
 #
 #   sudo deploy/install.sh [--site FILE] [--ha] [--rebuild] [--dry-run]
+#   sudo deploy/install.sh [--site FILE] [--ha] --restore BACKUP [--passphrase-file F | --identity F] [--force]
 #
 #   --site FILE  the host's settings (default /etc/epdg/site.env; start from deploy/site.env.example)
 #   --ha         this host is a node of an ePDG HA pair: install everything, start and enable nothing
@@ -11,9 +12,15 @@
 #   --rebuild    build the images even when their tags exist
 #   --dry-run    render the files into a temporary directory and show how they differ from the installed
 #                ones; build, write and start nothing
+#   --restore F  put back the files of a backup made by deploy/backup.sh (decrypt it, check every checksum,
+#                keep what you edited by hand), then install as above; see deploy/README.md "Backup and restore"
+#   --passphrase-file F | --identity F   how to decrypt the backup (a passphrase file, or an age identity file)
+#   --node a|b   with --restore: the node letter this host must be (default: its own, if it has one)
+#   --force      with --restore: accept a backup of the other node letter
 #
 # PREFIX (default /opt/epdg) and EPDG_PROJECT (default epdg) can be set in the environment.
 # A file you edited by hand is kept: the new version is written next to it as <file>.new.
+# shellcheck source-path=SCRIPTDIR disable=SC2034,SC2153
 set -euo pipefail
 
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
@@ -21,39 +28,34 @@ D=$ROOT/deploy
 PREFIX=${PREFIX:-/opt/epdg}
 PROJECT=${EPDG_PROJECT:-epdg}
 SITE=/etc/epdg/site.env
-HA=0 REBUILD=0 DRY=0
+HA=0 REBUILD=0 DRY=0 RESTORE='' RPASS='' RIDENT='' FORCE=0 NODE_WANT=''
 while [ $# -gt 0 ]; do
 	case $1 in
 	--site) SITE=${2:?--site needs a file}; shift 2 ;;
 	--ha) HA=1; shift ;;
 	--rebuild) REBUILD=1; shift ;;
 	--dry-run) DRY=1; shift ;;
-	-h | --help) sed -n '2,17p' "$0"; exit 0 ;;
+	--restore) RESTORE=${2:?--restore needs a backup file}; shift 2 ;;
+	--passphrase-file) RPASS=${2:?--passphrase-file needs a file}; shift 2 ;;
+	--identity) RIDENT=${2:?--identity needs a file}; shift 2 ;;
+	--force) FORCE=1; shift ;;
+	--node) NODE_WANT=${2:?--node needs a or b}; shift 2 ;;
+	-h | --help) sed -n '2,/^set -euo/{/^set -euo/d;/^# shellcheck/d;p}' "$0"; exit 0 ;;
 	*) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
 	esac
 done
-die() { echo "install.sh: $*" >&2; exit 1; }
-say() { echo "== $*"; }
+# shellcheck source=lib.sh
+. "$D/lib.sh"
 [ "$(id -u)" = 0 ] || [ "$DRY" = 1 ] || die "run as root"
-[ -f "$SITE" ] || die "no site file $SITE (copy deploy/site.env.example there and fill it in)"
 
-# --- the site file: KEY=VALUE lines, only the known keys (it is read, never executed)
-EPDG_IP='' AAA_IP='' PGW_GTPC_IP='' MCC='' MNC='' XDP_IF='' XDP_MODE=native
-while IFS='=' read -r k v || [ -n "$k" ]; do
-	k=$(printf '%s' "$k" | tr -d '[:space:]')
-	case $k in '' | \#*) continue ;; esac
-	v=${v%%#*}
-	v=$(printf '%s' "$v" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//' -e 's/^"\(.*\)"$/\1/')
-	case $k in
-	EPDG_IP | AAA_IP | PGW_GTPC_IP | MCC | MNC | XDP_IF | XDP_MODE) printf -v "$k" '%s' "$v" ;;
-	*) die "unknown setting $k in $SITE" ;;
-	esac
-done <"$SITE"
-ipv4() {
-	[[ $1 =~ ^([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})\.([0-9]{1,3})$ ]] || return 1
-	local o
-	for o in "${BASH_REMATCH[@]:1}"; do [ "$((10#$o))" -le 255 ] || return 1; done
-}
+# --- a restore puts the backup's files back first (the site file included), then the install below runs
+if [ -n "$RESTORE" ]; then
+	# shellcheck source=restore.sh
+	. "$D/restore.sh"
+	restore_backup
+fi
+[ -f "$SITE" ] || die "no site file $SITE (copy deploy/site.env.example there and fill it in)"
+read_site "$SITE"
 for k in EPDG_IP AAA_IP PGW_GTPC_IP; do ipv4 "${!k}" || die "$k in $SITE is not an IPv4 address: '${!k}'"; done
 [ "$EPDG_IP" != "$AAA_IP" ] || die "EPDG_IP and AAA_IP must be two addresses"
 [[ $MCC =~ ^[0-9]{3}$ ]] || die "MCC must be 3 digits: '$MCC'"
@@ -66,14 +68,8 @@ MNC_LENGTH=${#MNC}
 FQDN=epdg.epc.mnc$MNC3.mcc$MCC.pub.3gppnetwork.org
 
 # --- the images: the ePDG at this checkout's commit, the AAA at its vendored pin
-git_() { git -c safe.directory="$ROOT" -C "$ROOT" "$@"; }
-REV=$(git_ rev-parse --short=12 HEAD 2>/dev/null) || die "run from a git checkout of EasyCore-ePDG"
-[ -z "$(git_ status --porcelain --untracked-files=no)" ] || REV=$REV-dirty
+kit_revs
 VERSION=$(sed -n 's/^VERSION?=//p' "$ROOT/Makefile")+easycore.$REV
-AAA_PIN=$(sed -n 's/^pin=//p' "$D/aaa/upstream/UPSTREAM")
-[[ $AAA_PIN =~ ^[0-9a-f]{40}$ ]] || die "deploy/aaa/upstream/UPSTREAM names no pin"
-EPDG_IMAGE=easycore-epdg:$REV
-AAA_IMAGE=easycore-epdg-aaa:${AAA_PIN:0:12}
 
 # --- render everything into a staging directory first
 ST=$(mktemp -d)
@@ -101,13 +97,7 @@ net.ipv4.conf.all.rp_filter = 0
 net.ipv4.conf.default.rp_filter = 0
 net.ipv4.conf.$XDP_IF_KEY.rp_filter = 0
 EOF
-cat >"$ST/easycore-epdg.default" <<EOF
-# /etc/default/easycore-epdg: read by EasyCore-HA's epdg-aaa.service and epdg-main.service, and copied to
-# the standby by the file sync (list it under sync.paths). Written by deploy/install.sh --ha.
-EPDG_PROJECT=$PROJECT
-EPDG_COMPOSE=$PREFIX/compose.yml
-EPDG_COMPOSE_HA=$PREFIX/compose.ha.yml
-EOF
+gen_default_env >"$ST/easycore-epdg.default"
 # target -> staged file, mode
 FILES=(
 	"$PREFIX/compose.yml|compose.yml|0644"
@@ -124,12 +114,7 @@ fi
 
 if [ "$DRY" = 1 ]; then
 	say "dry run: ePDG $EPDG_IMAGE, AAA $AAA_IMAGE, $FQDN"
-	for f in "${FILES[@]}"; do
-		IFS='|' read -r dst src _ <<<"$f"
-		if [ ! -e "$dst" ]; then echo "new: $dst"
-		elif cmp -s "$ST/$src" "$dst"; then echo "same: $dst"
-		else echo "differs: $dst"; diff -u "$dst" "$ST/$src" | sed 's/^/  /' || true; fi
-	done
+	report_files
 	exit 0
 fi
 
@@ -183,31 +168,7 @@ build "$AAA_IMAGE" "$D/aaa/Dockerfile" "$D/aaa" --label "org.opencontainers.imag
 build "$EPDG_IMAGE" "$D/epdg/Dockerfile" "$ROOT" --build-arg "VERSION=$VERSION" --label "org.opencontainers.image.revision=$REV"
 
 # --- the files; a target edited by hand is kept (its last installed version is under $PREFIX/.base)
-CHANGED=0 KEPT=0
-put() { # put <target> <staged file> <mode>
-	local dst=$1 new=$ST/$2 mode=$3 base=$PREFIX/.base$1
-	install -d -m 0755 "$(dirname "$dst")" "$(dirname "$base")"
-	if [ -e "$dst" ] && cmp -s "$new" "$dst"; then
-		install -m 0644 "$new" "$base"
-		rm -f "$dst.new"
-		return
-	fi
-	if [ -e "$dst" ] && ! { [ -e "$base" ] && cmp -s "$dst" "$base"; }; then
-		install -m "$mode" "$new" "$dst.new"
-		echo "kept your edited $dst; the new version is $dst.new" >&2
-		KEPT=$((KEPT + 1))
-		return
-	fi
-	install -m "$mode" "$new" "$dst"
-	install -m 0644 "$new" "$base"
-	rm -f "$dst.new"
-	CHANGED=$((CHANGED + 1))
-	echo "wrote $dst"
-}
-for f in "${FILES[@]}"; do
-	IFS='|' read -r dst src mode <<<"$f"
-	put "$dst" "$src" "$mode"
-done
+put_all
 "$D/gen-certs.sh" "$PREFIX/certs" "$FQDN"
 install -d -m 0755 "$PREFIX/run/epdg-log" "$PREFIX/run/aaa-log" /var/lib/epdg/state
 sysctl -q -p /etc/sysctl.d/90-easycore-epdg.conf
@@ -222,14 +183,24 @@ if [ "$HA" = 1 ]; then
 	drv=$(docker info --format '{{.CgroupDriver}}' 2>/dev/null || true)
 	[ "$drv" = systemd ] || echo "note: Docker's cgroup driver is '$drv'; the pair's kill needs systemd (\"exec-opts\": [\"native.cgroupdriver=systemd\"])" >&2
 	say "ready as an ePDG pair node; nothing was started ($CHANGED files written, $KEPT kept)"
-	cat <<EOF
-Next, as EasyCore-HA's packaging/epdg/README.md describes:
-  1. install easycore-ha and its units, and put packaging/epdg/compose.ha.yml in $PREFIX
-  2. write /etc/epdg/ha/epdg.yaml, the same on both nodes, with
-       sync.paths: [/etc/default/easycore-epdg, $PREFIX/compose.yml, $PREFIX/compose.ha.yml]
-       sync.trees: [$PREFIX/epdg, $PREFIX/aaa, $PREFIX/certs]
-  3. easycore-ha init on each node, then enable easycore-ha.service on both
+	if [ "${RESTORED:-0}" = 1 ]; then
+		cat <<EOF
+Restored: node.yaml, the pair key and the WireGuard key came back, so there is no keys or init step. Next:
+  1. deploy/network.sh --ha       the host network (needs the site file's network keys)
+  2. deploy/pair.sh controller    build easycore-ha at its pinned tag, install it and its units
+  3. deploy/pair.sh render        ha0, /etc/epdg/ha/epdg.yaml, /etc/default/easycore-epdg, compose.ha.yml
+  4. systemctl enable --now easycore-ha.service   (see deploy/README.md "Backup and restore")
 EOF
+	else
+		cat <<EOF
+Next, with deploy/pair.sh (see deploy/README.md "HA pair"):
+  1. deploy/network.sh --ha       the host network (OSPF, the node loopback, no service /32s)
+  2. deploy/pair.sh keys          the pair key (the same on both nodes) and this node's WireGuard key
+  3. deploy/pair.sh controller    build easycore-ha at its pinned tag, install it and its units
+  4. deploy/pair.sh render        ha0, /etc/epdg/ha/epdg.yaml, /etc/default/easycore-epdg, compose.ha.yml
+  5. deploy/pair.sh init          the node identity; then enable easycore-ha.service on both nodes
+EOF
+	fi
 	exit 0
 fi
 
