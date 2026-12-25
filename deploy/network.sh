@@ -23,7 +23,7 @@
 #   /etc/systemd/network/20-<TRANSIT_IF>.network.d/40-mtu.conf   when TRANSIT_MTU is set
 #   /etc/frr/daemons (ospfd=yes), /etc/frr/frr.conf     OSPF on the transit NIC, svc0 and dummy-node passive
 #
-# FRR is restarted, never reloaded, and only when frr.conf or the transit configuration changed: a networkd
+# FRR is restarted, never reloaded, and only when frr.conf, the transit configuration or networkd's own settings changed: a networkd
 # reconfigure of the transit NIC makes the kernel drop zebra's nexthop groups, and only a restart brings the
 # OSPF routes back. Expect the OSPF adjacency to drop for a few seconds. A file you edited by hand is kept and
 # the new version is written next to it as <file>.new (the .base mechanism of install.sh).
@@ -213,7 +213,10 @@ if [ "$frr_changed" = 1 ]; then
 fi
 systemctl enable -q frr
 # FRR is never reloaded here: a reload re-applies the whole configuration and can flush what zebra learned.
-if [ "$frr_changed" = 1 ] || { [ "$net_changed" = 1 ] && systemctl is-active -q frr; }; then
+transit_changed=0
+changed "$NETD/20-$T.*" && transit_changed=1
+changed '/etc/systemd/networkd.conf.d/*' && transit_changed=1
+if [ "$frr_changed" = 1 ] || { [ "$transit_changed" = 1 ] && systemctl is-active -q frr; }; then
 	echo "warning: restarting FRR: the OSPF adjacency drops for a few seconds" >&2
 	systemctl restart frr
 fi
