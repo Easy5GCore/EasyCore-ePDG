@@ -134,10 +134,14 @@ if [ "$DRY" = 1 ]; then
 fi
 
 # --- Docker
-if ! command -v docker >/dev/null || ! docker compose version >/dev/null 2>&1; then
-	command -v apt-get >/dev/null || die "install Docker and its compose plugin first"
-	say "installing Docker"
-	apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q docker.io docker-compose-v2
+pkgs=()
+command -v docker >/dev/null || pkgs+=(docker.io)
+docker compose version >/dev/null 2>&1 || pkgs+=(docker-compose-v2)
+docker buildx version >/dev/null 2>&1 || pkgs+=(docker-buildx) # the legacy builder is deprecated
+if [ ${#pkgs[@]} -gt 0 ]; then
+	command -v apt-get >/dev/null || die "install ${pkgs[*]} first"
+	say "installing ${pkgs[*]}"
+	apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${pkgs[@]}"
 fi
 DJ=/etc/docker/daemon.json
 if [ ! -e "$DJ" ]; then

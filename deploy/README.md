@@ -59,7 +59,7 @@ shows what would change and touches nothing.
 
 ## Before you start
 
-- Ubuntu 26.04 LTS, as root. `install.sh` installs Docker and its compose plugin when they are missing.
+- Ubuntu 26.04 LTS, as root. `install.sh` installs Docker, its compose plugin and buildx when they are missing.
 - The host network: the two service addresses as /32s (on a dummy interface announced into OSPF, or on a LAN
   interface), a route to the phones' Wi-Fi network with the ePDG address as source, and the core reachable. The
   EasyOpen5GS [reference lab guide](https://github.com/Easy5GCore/EasyOpen5GS/blob/main/docs/guides/reference-lab.md#9-the-epdg-vm)
