@@ -1,0 +1,7 @@
+# The EasyCore-HA release the ePDG pair runs (deploy/pair.sh controller builds exactly this).
+# EASYCORE_HA_COMMIT is what the tag must point at: the build refuses anything else.
+# To upgrade: set a newer tag and its commit here, commit, then run pair.sh controller on each node.
+EASYCORE_HA_REPO=https://github.com/Easy5GCore/EasyCore-HA.git
+EASYCORE_HA_TAG=v0.4.0
+EASYCORE_HA_COMMIT=cf7c40563df7c86253f9725085a44f2efcb3782f
+GO_IMAGE=golang:1.27-trixie
