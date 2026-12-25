@@ -7,6 +7,8 @@
 #   --site FILE  the host's settings (default /etc/epdg/site.env; start from deploy/site.env.example)
 #   --ha         a node of an ePDG HA pair: svc0 holds no service /32 (easycore-ha adds EPDG_IP, AAA_IP and
 #                the routes on the active node), and NODE_LOOPBACK is required
+#   --adopt      take over files this kit never wrote (a host set up by hand): each is replaced and kept as
+#                <file>.pre-kit. Files the kit wrote and you edited since are still kept
 #   --dry-run    show how the rendered files differ from the installed ones; change nothing
 #   --print      print the rendered files (implies --dry-run, no root needed)
 #   --out DIR    write the rendered files under DIR at their target paths (implies --dry-run)
@@ -32,11 +34,12 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 D=$ROOT/deploy
 SITE=/etc/epdg/site.env
-HA=0 DRY=0 PRINT=0 OUT=''
+HA=0 DRY=0 PRINT=0 OUT='' ADOPT=0
 while [ $# -gt 0 ]; do
 	case $1 in
 	--site) SITE=${2:?--site needs a file}; shift 2 ;;
 	--ha) HA=1; shift ;;
+	--adopt) ADOPT=1; shift ;;
 	--dry-run) DRY=1; shift ;;
 	--print) DRY=1 PRINT=1; shift ;;
 	--out) OUT=${2:?--out needs a directory}; DRY=1; shift 2 ;;

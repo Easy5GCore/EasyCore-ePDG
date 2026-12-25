@@ -187,6 +187,20 @@ The installed files and what they are:
 /var/lib/easycore-epdg-kit/              the controller build, kept for the next node
 ```
 
+### Taking over a host set up by hand
+
+On a host whose network or pair files were written by hand (or by your own scripts), the kit keeps every
+file it did not write and puts its version next to it as `<file>.new`. Once `--dry-run` shows that the
+differences are the ones you expect, take the files over with `--adopt`: each is replaced by the kit's
+version and the old one is kept as `<file>.pre-kit`. From then on the kit manages them, and a later hand
+edit is kept as usual. Adopt the standby first, make it active, then adopt the other node.
+
+```sh
+sudo deploy/network.sh --ha --dry-run      # read the differences
+sudo deploy/network.sh --ha --adopt        # restarts FRR if frr.conf changes
+sudo deploy/pair.sh render --adopt
+```
+
 ## Backup and restore
 
 ```sh

@@ -16,6 +16,8 @@
 #   status                      what is installed and running, read-only
 #
 #   --site FILE  the host's settings (default /etc/epdg/site.env)
+#   --adopt      take over files this kit never wrote (a host set up by hand): each is replaced and kept as
+#                <file>.pre-kit. Files the kit wrote and you edited since are still kept
 #   --dry-run    change nothing: show what would be done, and how rendered files differ from installed ones
 #   --print      with render: print the rendered files (no root needed)
 #   --out DIR    with render: write the rendered files under DIR at their target paths
@@ -29,10 +31,11 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 D=$ROOT/deploy
 SITE=/etc/epdg/site.env
-DRY=0 PRINT=0 OUT='' DIST='' CMD='' REBUILD=0 FORCE=0 PAIRKEY_SRC=''
+DRY=0 PRINT=0 OUT='' ADOPT=0 DIST='' CMD='' REBUILD=0 FORCE=0 PAIRKEY_SRC=''
 while [ $# -gt 0 ]; do
 	case $1 in
 	--site) SITE=${2:?--site needs a file}; shift 2 ;;
+	--adopt) ADOPT=1; shift ;;
 	--dry-run) DRY=1; shift ;;
 	--print) DRY=1 PRINT=1; shift ;;
 	--out) OUT=${2:?--out needs a directory}; DRY=1; shift 2 ;;

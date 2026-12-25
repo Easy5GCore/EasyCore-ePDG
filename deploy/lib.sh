@@ -82,6 +82,8 @@ apt_need() { # apt_need <command>:<package>...
 
 # --- writing files. FILES entries are "target|staged file|mode[|owner:group]"; staged files are under $ST.
 # The mode of operation is set by the script: DRY=1 changes nothing (report_files, print_files, out_files).
+# ADOPT=1 (--adopt) takes over files the kit never wrote (no .base copy), keeping each as <file>.pre-kit;
+# a file the kit wrote and you edited since is still kept.
 CHANGED=0 KEPT=0 CHANGED_FILES=() KEPT_FILES=()
 put() { # put <target> <staged file> <mode> [owner:group]
 	local dst=$1 new=$ST/$2 mode=$3 own=${4:-} base=$PREFIX/.base$1 opt=()
@@ -92,7 +94,11 @@ put() { # put <target> <staged file> <mode> [owner:group]
 		rm -f "$dst.new"
 		return
 	fi
-	if [ -e "$dst" ] && ! { [ -e "$base" ] && cmp -s "$dst" "$base"; }; then
+	if [ -e "$dst" ] && [ ! -e "$base" ] && [ "${ADOPT:-0}" = 1 ]; then
+		# --adopt: a file the kit never wrote (a host set up by hand) is taken over; the old one is kept.
+		cp -p "$dst" "$dst.pre-kit"
+		echo "adopted $dst (the previous file is $dst.pre-kit)" >&2
+	elif [ -e "$dst" ] && ! { [ -e "$base" ] && cmp -s "$dst" "$base"; }; then
 		install -m "$mode" "${opt[@]}" "$new" "$dst.new"
 		echo "kept your edited $dst; the new version is $dst.new" >&2
 		KEPT=$((KEPT + 1))
