@@ -28,7 +28,11 @@ Phone ── SWu (IKEv2, EAP-AKA, IPsec) ──▶ epdg ── S2b (GTPv2-C, GTP
 | File | What it is |
 | --- | --- |
 | `install.sh` | Builds the two images and installs the stack. Run as root from a checkout of this repository. |
-| `site.env.example` | The host's settings: the two service addresses, the core's PGW-C, the PLMN and the XDP interface. |
+| `site.env.example` | The host's settings: the two service addresses, the core's PGW-C, the PLMN and the XDP interface, and the network and pair keys below. |
+| `network.sh` | The L3 host network from the site file: transit NIC, service /32s, policy routing, FRR with OSPF. |
+| `pair.sh` | The HA pair: the keys, the controller (EasyCore-HA, pinned in `pair.pin`), the pair link `ha0` and the controller's configuration. |
+| `backup.sh`, `restore.sh` | An age-encrypted backup of the host, and what `install.sh --restore` does with it. |
+| `lib.sh`, `agerun.sh` | Shared helpers (site file, the hand-edit rule, age with a passphrase file). Sourced, never run. |
 | `compose.yml.in` | The compose file (`/opt/epdg/compose.yml`). |
 | `epdg.yaml.in` | The ePDG's configuration (`/opt/epdg/epdg/epdg.yaml`). |
 | `aaa.config.in` | The AAA's configuration (`/opt/epdg/aaa/aaa.config`). |
@@ -61,9 +65,10 @@ shows what would change and touches nothing.
 
 - Ubuntu 26.04 LTS, as root. `install.sh` installs Docker, its compose plugin and buildx when they are missing.
 - The host network: the two service addresses as /32s (on a dummy interface announced into OSPF, or on a LAN
-  interface), a route to the phones' Wi-Fi network with the ePDG address as source, and the core reachable. The
-  EasyOpen5GS [reference lab guide](https://github.com/Easy5GCore/EasyOpen5GS/blob/main/docs/guides/reference-lab.md#9-the-epdg-vm)
-  shows a complete L3 setup. On an HA pair the two addresses float, and EasyCore-HA puts them on the active node.
+  interface), a route to the phones' Wi-Fi network with the ePDG address as source, and the core reachable.
+  [Host network (L3)](#host-network-l3) sets it up from the site file; the EasyOpen5GS
+  [reference lab guide](https://github.com/Easy5GCore/EasyOpen5GS/blob/main/docs/guides/reference-lab.md#9-the-epdg-vm)
+  shows the same by hand. On an HA pair the two addresses float, and EasyCore-HA puts them on the active node.
 - The core's side, in EasyOpen5GS (Core setup, the **EasyIMS** step: the AAA server and the ePDG address): the HSS
   and the SMF connect to the AAA as `aaa.epc.mnc<MNC>.mcc<MCC>.3gppnetwork.org` on `AAA_IP:3868`, and the DNS
   answers `epdg.epc.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org` with `EPDG_IP` (phones look it up).
@@ -89,30 +94,130 @@ docker compose -p epdg -f /opt/epdg/compose.yml ps
 curl -s http://203.0.113.10:8080/api/v1/status
 ```
 
-## Install on an HA pair
+## Host network (L3)
 
-On **both** nodes, with the **same** site file (`EPDG_IP` and `AAA_IP` are the pair's floating addresses):
+`network.sh` renders the host's L3 network from the site file, for a host that reaches the core over a routed
+transit link with OSPF. Skip it if you set the network up yourself. Set the network keys in `/etc/epdg/site.env`
+(`TRANSIT_IF`, `TRANSIT_IP`, `TRANSIT_GW`, `OSPF_IMPORT_NETS`, optionally `TRANSIT_MTU`, `OSPF_DENY_NETS`,
+`SERVICE_IPS_EXTRA`, `NODE_LOOPBACK`, `WIFI_ROUTES`; see `site.env.example`), then:
 
 ```sh
-sudo deploy/install.sh --ha
+deploy/network.sh --dry-run      # what would change, as a diff against the installed files
+deploy/network.sh --print        # the rendered files, nothing else
+sudo deploy/network.sh           # a single host
+sudo deploy/network.sh --ha      # a pair node
 ```
 
-`--ha` builds the images and writes the files like a single install, plus `/etc/default/easycore-epdg`, and
-starts and enables nothing: only `easycore-ha` starts the containers, on the active node. Then follow
-EasyCore-HA's [`packaging/epdg/README.md`](https://github.com/Easy5GCore/EasyCore-HA/blob/main/packaging/epdg/README.md):
+It writes systemd-networkd files (`/etc/systemd/network`): a dummy `svc0` that holds the service /32s, an optional
+dummy `dummy-node` with `NODE_LOOPBACK`, the transit address with its optional MTU, a second routing table (200,
+default via `TRANSIT_GW`) and the rules that use it (traffic from a service /32 leaves on transit; traffic to
+`OSPF_IMPORT_NETS` and to the transit network stays in the main table), and the Wi-Fi routes with `EPDG_IP` as
+source. It writes `/etc/frr/frr.conf`: OSPF on the transit interface (router id = `TRANSIT_IP`, no authentication,
+broadcast, priority 0), `svc0` and `dummy-node` passive, and an import filter that installs only /32s from
+`OSPF_IMPORT_NETS` (never `OSPF_DENY_NETS`), with the node loopback (else `EPDG_IP`) as their source address: the ePDG
+installs its ESP states with the source of its route to the phone.
 
-1. Install `easycore-ha` and its units, and copy `packaging/epdg/compose.ha.yml` to `/opt/epdg/compose.ha.yml`.
-2. Write `/etc/epdg/ha/epdg.yaml`, the same on both nodes, with the stack's files in the file sync:
-   ```yaml
-   sync:
-     paths: [/etc/default/easycore-epdg, /opt/epdg/compose.yml, /opt/epdg/compose.ha.yml]
-     trees: [/opt/epdg/epdg, /opt/epdg/aaa, /opt/epdg/certs]
+- `--ha`: `svc0` holds no service /32. easycore-ha adds `EPDG_IP`, `AAA_IP` and the Wi-Fi routes on the active
+  node, so the routes are left out of the transit file. `NODE_LOOPBACK` is required.
+- FRR is **restarted, never reloaded**, and only when `frr.conf` or the transit configuration changed: a
+  networkd reconfigure of the transit NIC makes the kernel drop zebra's nexthop groups, and only a restart brings the
+  OSPF routes back. The script prints a warning first; the OSPF adjacency drops for a few seconds. Run it on
+  the standby first.
+- A file you edited by hand is kept and the new version is written as `<file>.new` (the same `.base` rule as
+  `install.sh`). On a pair node easycore-ha adds one `ip ospf cost` line under `interface svc0` in `frr.conf`; the
+  script carries it over and does not count it as an edit.
+- It installs `frr` when it is missing, enables it, and sets `ospfd=yes` in `/etc/frr/daemons`.
+
+## HA pair
+
+An ePDG pair is two hosts with the same stack and EasyCore-HA's `easycore-ha` as controller. The two nodes share the
+stack settings and the pair key; the network and pair keys of the site file differ per node (marked "per node" in
+`site.env.example`). The pair link `ha0` is a WireGuard tunnel between the nodes' transit addresses; it carries the
+heartbeats and the file sync and is never announced into OSPF. Nothing here starts or enables the controller or the
+ePDG: every script ends by printing the next step.
+
+In order. Node A first, then node B; "both" means the step runs on each node.
+
+1. **Both: the site file.** Copy `site.env.example` to `/etc/epdg/site.env` and fill in the stack keys (identical on both
+   nodes) and the per-node keys. For the other node's WireGuard public key (`PEER_WG_PUBLIC_KEY`) come back after step 4.
+2. **Both: the host network.** `sudo deploy/network.sh --ha`.
+3. **Both: the stack.** `sudo deploy/install.sh --ha` builds the images and writes the files; it starts nothing.
+4. **Both: the keys.** `sudo deploy/pair.sh keys`. On node A it makes the pair key (`/etc/epdg/ha/pair.key.pending`,
+   0600) and the WireGuard key (`/etc/epdg/ha/wg.key`, 0600), and prints the WireGuard **public** key. Neither
+   private value is ever printed. Node B must get the **same pair key**:
+   ```sh
+   # on node A (as root; the key travels over ssh and is never shown)
+   cat /etc/epdg/ha/pair.key.pending | ssh root@NODE_B "/path/to/EasyCore-ePDG/deploy/pair.sh keys --pair-key-file -"
    ```
-   and `epdg-aaa.service` listening on `tcp AAA_IP:3868`, `epdg-main.service` on `udp EPDG_IP:500`, `:4500`,
-   `:2123`, `:2152` and `tcp EPDG_IP:8080`, with `xdp: [XDP_IF]` and `tcx: [vc-xfrm0]`.
-3. `easycore-ha init` on each node, then enable `easycore-ha.service` on both.
+   Then run `pair.sh keys` on node B (it makes its own WireGuard key and prints its public key). Each node's
+   public key goes into the other node's site file as `PEER_WG_PUBLIC_KEY`. A WireGuard key is never shared, and the
+   public keys are not secret.
+5. **Both: the controller.** `sudo deploy/pair.sh controller` builds `easycore-ha` at the tag and commit named in
+   `deploy/pair.pin` (v0.4.0), inside a `golang` container with host networking (Docker runs without iptables rules
+   here), and installs the binary to `/usr/local/bin` and the units to `/etc/systemd/system`. The build refuses a tag that
+   does not point at the pinned commit. To upgrade the controller, change the pin, commit, and run this again on each
+   node (restart `easycore-ha` on the standby first).
+6. **Both: the configuration.** `sudo deploy/pair.sh render` writes the `ha0` networkd files (the WireGuard key is copied
+   to `/etc/systemd/network/epdg-ha0.key`, readable by `systemd-network` only), `/etc/epdg/ha/epdg.yaml` (floating
+   addresses, the Wi-Fi routes, the listening sockets, the file sync of the stack's files), `/etc/default/easycore-epdg`
+   and `/opt/epdg/compose.ha.yml`. `--dry-run` shows the diff; `--print` prints the files.
+7. **Both: the identity.** `sudo deploy/pair.sh init` runs `easycore-ha init` with the values of the site file; it writes
+   `/etc/epdg/node.yaml` and `/etc/epdg/ha/pair.key` and removes the pending key file. It refuses to run on an
+   initialised node without `--force`.
+8. **Check.** `sudo deploy/pair.sh status` (read-only) and `easycore-ha check` on each node. The `ha0` link must show a
+   handshake.
+9. **Start.** On node A, then node B: `sudo systemctl enable --now easycore-ha.service`. A becomes active (it holds the
+   floating addresses and runs the stack), B copies the stack's files and the images from A and stays standby. Install
+   node A first: its certificate reaches node B through the file sync, so both present the same one.
 
-Install Node A first. Its certificate reaches Node B by the file sync, so both nodes present the same one.
+Allow UDP `WG_PORT` between the transit addresses, and the controller's ports on the pair link
+(`packaging/epdg/README.md` in EasyCore-HA lists them). `--dry-run` works on every `pair.sh` command.
+
+The installed files and what they are:
+
+```
+/etc/epdg/site.env                       the settings (per node keys differ)
+/etc/epdg/ha/pair.key(.pending)          the pair key: the same on both nodes
+/etc/epdg/ha/wg.key, wg.pub              this node's WireGuard key (0600) and its public key
+/etc/epdg/ha/epdg.yaml                   the controller's configuration (the same on both nodes)
+/etc/epdg/node.yaml                      this node's identity (easycore-ha init)
+/etc/systemd/network/05-epdg-ha0.*       the pair link; epdg-ha0.key is the WireGuard key's copy for networkd
+/usr/local/bin/easycore-ha, /etc/systemd/system/{easycore-ha.service,epdg-aaa.service,epdg-main.service,
+                                  epdg-ha-active.target,epdgha.slice}   the controller
+/var/lib/easycore-epdg-kit/              the controller build, kept for the next node
+```
+
+## Backup and restore
+
+```sh
+sudo deploy/backup.sh --passphrase-file /root/backup.pass /root/epdg-a.age     # or: --recipient age1...
+sudo deploy/install.sh [--ha] --restore /root/epdg-a.age --passphrase-file /root/backup.pass
+```
+
+`backup.sh` writes one age-encrypted tar (0600; `age` comes from apt, installed like Docker). It holds the site file,
+`/opt/epdg/certs`, the rendered configs (`/opt/epdg/epdg`, `/opt/epdg/aaa`, the compose files and the `.base` copies),
+`/etc/epdg/ha` (the HA configuration, the pair key and the WireGuard key), `/etc/epdg/node.yaml`, the networkd copy of
+the WireGuard key, and a `manifest.json` with the kit commit, the image tags, the AAA pin, the controller tag, the
+host name, the node letter, the time, and the sha256, mode and owner of every file. It holds private keys: keep it
+off the host. Encrypt with a passphrase file (first line) or to one or more age public keys (`--recipient`); decrypt
+with `--passphrase-file` or `--identity KEYFILE`. There is no unencrypted backup.
+
+`install.sh --restore FILE`:
+
+1. decrypts it, checks the manifest, **every sha256** and that the archive holds nothing else; one wrong byte stops it;
+2. refuses a backup of the other node letter unless `--force`. This host's letter is `--node a|b`, else its
+   `node.yaml`, else its site file; a fresh host has none and takes the backup's;
+3. puts the files back under the hand-edit rule: a file you edited since the last install is kept and the backup's
+   version is written as `<file>.new`; the `.base` copies come back with their files, so edits made on the old
+   host stay edits. A key or certificate already on the host is never replaced (the backup's is `<file>.new`);
+4. runs the normal install (builds the images at the current checkout, so the image tags can differ from the backup's),
+   and for a pair node prints the next steps. A backup of a pair node restores as `--ha` and starts nothing.
+
+`--dry-run` with `--restore` decrypts, verifies and lists what would be written, and writes nothing. To replace a
+failed pair node: install the OS, clone this repository, restore the backup of that node, then
+`deploy/network.sh --ha`, `deploy/pair.sh controller`, `deploy/pair.sh render` and enable `easycore-ha.service`;
+`init` is not needed, because `node.yaml` and the pair key came back. Back up each node separately, after any change
+of the site file, the certificates or the pair.
 
 ## Upgrade
 
