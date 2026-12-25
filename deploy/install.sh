@@ -141,7 +141,8 @@ docker buildx version >/dev/null 2>&1 || pkgs+=(docker-buildx) # the legacy buil
 if [ ${#pkgs[@]} -gt 0 ]; then
 	command -v apt-get >/dev/null || die "install ${pkgs[*]} first"
 	say "installing ${pkgs[*]}"
-	apt-get update -q && DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${pkgs[@]}"
+	# needrestart would offer to restart docker (and so the stack) and frr: never from here
+	apt-get update -q && NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${pkgs[@]}"
 fi
 DJ=/etc/docker/daemon.json
 if [ ! -e "$DJ" ]; then
@@ -168,8 +169,15 @@ build() { # build <tag> <dockerfile> <context> [docker build options]
 		echo "image $tag present"
 		return
 	fi
-	say "building $tag (a few minutes)"
-	docker build -q -f "$file" -t "$tag" --label org.opencontainers.image.source=https://github.com/Easy5GCore/EasyCore-ePDG "$@" "$ctx" >/dev/null
+	local log=/var/log/easycore-epdg/build-${tag%%:*}.log
+	install -d -m 0755 /var/log/easycore-epdg
+	say "building $tag (a few minutes; log $log)"
+	# host networking: Docker runs without iptables rules here, so a bridged build step has no way out
+	if ! docker build --network host --progress plain -f "$file" -t "$tag" \
+		--label org.opencontainers.image.source=https://github.com/Easy5GCore/EasyCore-ePDG "$@" "$ctx" >"$log" 2>&1; then
+		tail -n 30 "$log" >&2
+		die "building $tag failed (full log: $log)"
+	fi
 }
 build "$AAA_IMAGE" "$D/aaa/Dockerfile" "$D/aaa" --label "org.opencontainers.image.revision=$AAA_PIN"
 build "$EPDG_IMAGE" "$D/epdg/Dockerfile" "$ROOT" --build-arg "VERSION=$VERSION" --label "org.opencontainers.image.revision=$REV"
