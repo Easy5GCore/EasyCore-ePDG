@@ -1,0 +1,6 @@
+# The ePDG image (deploy/epdg/Dockerfile) builds from the sources only.
+.git
+bin
+deploy
+docs
+images

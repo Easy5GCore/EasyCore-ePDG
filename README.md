@@ -53,6 +53,10 @@ pair is run by `easycore-ha` from [EasyCore-HA](https://github.com/Easy5GCore/Ea
 ePDG and its AAA run only on the active node, on floating /32s announced into OSPF, and a failover moves them.
 A single ePDG works as well; the stack's guides cover both.
 
+**Deploy it with [`deploy/`](deploy/README.md).** `deploy/install.sh` builds the ePDG from this repository and its
+3GPP AAA (vectorcore-aaa, vendored in `deploy/aaa`) as Docker images on the host, renders their configs from one
+site file, and installs the stack for a single host or for a node of the HA pair (`--ha`).
+
 ### Architecture
 
 The cluster is eight hosts on one routed network, with [EasyDNS](https://github.com/Easy5GCore/EasyDNS) as the fourth

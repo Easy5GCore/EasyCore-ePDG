@@ -1,0 +1,25 @@
+# The EasyCore ePDG stack: the ePDG and its 3GPP AAA. Written by deploy/install.sh from deploy/compose.yml.in;
+# re-run install.sh to change it (a hand edit is kept, and the new version goes next to it as compose.yml.new).
+# Host networking: each one binds its own service address (EPDG_IP, AAA_IP in the site file).
+# On an HA pair node the units of EasyCore-HA run it with compose.ha.yml as the second file.
+services:
+  aaa:
+    image: @AAA_IMAGE@
+    restart: unless-stopped
+    network_mode: host
+    volumes:
+      - ./aaa/aaa.config:/etc/aaa/aaa.config:ro
+      - ./run/aaa-log:/opt/aaa/log
+
+  epdg:
+    image: @EPDG_IMAGE@
+    restart: unless-stopped
+    network_mode: host
+    privileged: true          # XFRM netlink, TUN, BPF (XDP/TCX)
+    depends_on: [aaa]
+    volumes:
+      - ./epdg/epdg.yaml:/etc/vectorcore/epdg/epdg.yaml:ro
+      - ./certs:/etc/vectorcore/epdg/certs:ro
+      - ./run/epdg-log:/var/log/vectorcore/epdg
+      # a directory, not the file: the GTP-C restart counter is replaced by rename
+      - /var/lib/epdg/state:/var/lib/epdg/state:rw

@@ -1,0 +1,23 @@
+# The EasyCore ePDG stack on a single host (not on an HA pair node: there easycore-ha starts it).
+# Installed by deploy/install.sh.
+[Unit]
+Description=EasyCore ePDG (ePDG and 3GPP AAA, Docker)
+Documentation=https://github.com/Easy5GCore/EasyCore-ePDG/tree/main/deploy
+Requires=docker.service
+After=docker.service network-online.target frr.service
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Re-created at every start, so a changed config file is always read.
+ExecStart=/usr/bin/docker compose -p @PROJECT@ -f @PREFIX@/compose.yml up -d --force-recreate --remove-orphans
+# The ePDG stops first (compose stops in reverse dependency order): its SIGTERM sends the IKE Deletes and the
+# S2b Delete Session Requests while the AAA is still up.
+ExecStop=/usr/bin/docker compose -p @PROJECT@ -f @PREFIX@/compose.yml stop -t 15
+ExecStopPost=@PREFIX@/epdg-cleanup.sh
+TimeoutStartSec=120
+TimeoutStopSec=60
+
+[Install]
+WantedBy=multi-user.target
