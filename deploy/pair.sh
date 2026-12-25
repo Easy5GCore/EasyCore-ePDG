@@ -79,25 +79,32 @@ check_wg_pub() {
 
 # ---------------------------------------------------------------- keys
 cmd_keys() {
-	local src=$PAIRKEY_SRC k
-	if [ -e "$HAD/pair.key" ]; then
-		echo "pair key: present ($HAD/pair.key, used by easycore-ha)"
-	elif [ -e "$PENDING" ] && [ -z "$src" ]; then
-		echo "pair key: present ($PENDING, easycore-ha init takes it)"
-	elif [ "$DRY" = 1 ]; then
-		echo "pair key: would ${src:+take the one given}${src:-make a new one} ($PENDING, 0600)"
-	else
-		install -d -m 0755 "$HAD"
-		if [ -n "$src" ]; then
-			if [ "$src" = - ]; then k=$(head -c 4096); else k=$(head -c 4096 "$src"); fi
-			k=$(printf '%s' "$k" | tr -d '[:space:]')
-			[[ $k =~ ^[0-9a-fA-F]{64}$ ]] || die "the pair key must be 64 hex characters"
-			(umask 077; printf '%s\n' "${k,,}" >"$PENDING")
-			echo "pair key: taken from the other node ($PENDING, 0600)"
+	local src=$PAIRKEY_SRC k='' cur=''
+	if [ -n "$src" ]; then
+		if [ "$src" = - ]; then k=$(head -c 4096); else k=$(head -c 4096 "$src"); fi
+		k=$(printf '%s' "$k" | tr -d '[:space:]')
+		[[ $k =~ ^[0-9a-fA-F]{64}$ ]] || die "the pair key must be 64 hex characters"
+		k=${k,,}
+	fi
+	for cur in "$HAD/pair.key" "$PENDING"; do
+		[ -e "$cur" ] || continue
+		[ -z "$k" ] || [ "$(tr -d '[:space:]' <"$cur" 2>/dev/null)" = "$k" ] || die "this node already has a different pair key ($cur): the pair key must be the same on both nodes"
+		echo "pair key: present ($cur)"
+		break
+	done
+	if [ ! -e "$HAD/pair.key" ] && [ ! -e "$PENDING" ]; then
+		if [ "$DRY" = 1 ]; then
+			echo "pair key: would ${k:+take the one given}${k:-make a new one} ($PENDING, 0600)"
 		else
-			(umask 077; openssl rand -hex 32 >"$PENDING")
-			echo "pair key: made ($PENDING, 0600). Give it to the other node, not by mail or chat:"
-			echo "  sudo cat $PENDING | ssh OTHER_NODE sudo $D/pair.sh keys --pair-key-file -"
+			install -d -m 0755 "$HAD"
+			if [ -n "$k" ]; then
+				(umask 077; printf '%s\n' "$k" >"$PENDING")
+				echo "pair key: taken from the other node ($PENDING, 0600)"
+			else
+				(umask 077; openssl rand -hex 32 >"$PENDING")
+				echo "pair key: made ($PENDING, 0600). Give it to the other node, not by mail or chat:"
+				echo "  sudo cat $PENDING | ssh OTHER_NODE sudo $D/pair.sh keys --pair-key-file -"
+			fi
 		fi
 	fi
 	if [ -s "$WGKEY" ]; then
