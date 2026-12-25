@@ -298,6 +298,12 @@ cmd_render() {
 		[ ! -s "$WGKEY" ] || { cmp -s "$WGKEY" "$NETKEY" 2>/dev/null && echo "same: $NETKEY" || echo "differs: $NETKEY (the networkd copy of the WireGuard key)"; }
 		return 0
 	fi
+	if [ "$ADOPT" = 1 ] && [ ! -s "$WGKEY" ] && [ -s "$NETKEY" ]; then
+		# --adopt: a pair set up by hand has only networkd's copy of the key; it becomes the kit's 0600 master
+		install -d -m 0700 "$HAD"
+		install -m 0600 -o root -g root "$NETKEY" "$WGKEY"
+		echo "adopted the WireGuard key: $NETKEY is now kept as $WGKEY (0600)"
+	fi
 	put_all
 	if [ -s "$WGKEY" ]; then
 		# networkd reads the key as systemd-network: a copy of the 0600 master, readable by that group only
