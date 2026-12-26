@@ -10,7 +10,7 @@
 #   OUT                   the backup file (not overwritten if it exists; written 0600)
 #
 # Saved: the site file; /opt/epdg/{certs,epdg,aaa,.base}, compose.yml and compose.ha.yml; /etc/epdg/ha (the HA
-# configuration, the pair key and the WireGuard key); /etc/epdg/node.yaml; the networkd copy of the WireGuard
+# configuration, the pair key and the WireGuard key); /etc/epdg/node.yaml; the stack settings overrides (epdg.overrides.yaml, aaa.overrides.config); the networkd copy of the WireGuard
 # key; /etc/default/easycore-epdg. Not saved: logs, Docker images (rebuilt by the restore) and the ePDG's
 # runtime state. manifest.json (inside the archive) records the kit commit, the image tags, the AAA pin, the host
 # name, the node letter, the time, and the sha256, mode and owner of every file. The backup holds private keys:
@@ -60,7 +60,7 @@ add() { # add <path>: a file, or every file under a directory
 }
 add "$SITE"
 for p in "$PREFIX/certs" "$PREFIX/epdg" "$PREFIX/aaa" "$PREFIX/.base" "$PREFIX/compose.yml" "$PREFIX/compose.ha.yml" \
-	/etc/epdg/ha /etc/epdg/node.yaml /etc/systemd/network/epdg-ha0.key /etc/default/easycore-epdg; do
+	/etc/epdg/ha /etc/epdg/node.yaml /etc/epdg/epdg.overrides.yaml /etc/epdg/aaa.overrides.config /etc/systemd/network/epdg-ha0.key /etc/default/easycore-epdg; do
 	add "$p"
 done
 if [ "$DRY" = 1 ]; then
