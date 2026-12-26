@@ -4,12 +4,14 @@
 # on the management address only, with a self-signed certificate made here. It does nothing for anyone but the
 # node's owner: claim it with an owner code (see deploy/README.md "Management API").
 #
-#   sudo deploy/api.sh install [--listen IP[:PORT]] [--rebuild] [--new-cert] [--dry-run]
+#   sudo deploy/api.sh install [--listen IP[:PORT]] [--rebuild] [--new-cert] [--new-key] [--dry-run]
 #   sudo deploy/api.sh status
 #
 #   --listen A  the address (and port) it listens on; default: MGMT_IP of the site file, port 8443
 #   --rebuild   build the binary even when it is up to date
-#   --new-cert  make a new certificate (the fingerprint changes: an owner must pin it again)
+#   --new-cert  sign the certificate again with the SAME key (a new serial and dates: the owner's pin on the key holds)
+#   --new-key   make a new key as well (the key changes: an owner must pin it again; the API's POST /api/v1/tls/stage
+#               and /tls/activate do this without a root shell and without losing the owner)
 #   --dry-run   show what would be done
 #
 # Owner code (run on the node, as root):  easycore-epdg-api owner-code
@@ -20,13 +22,14 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 D=$ROOT/deploy
 SITE=/etc/epdg/site.env
-DRY=0 REBUILD=0 NEWCERT=0 CMD='' LISTEN=''
+DRY=0 REBUILD=0 NEWCERT=0 NEWKEY=0 CMD='' LISTEN=''
 while [ $# -gt 0 ]; do
 	case $1 in
 	--site) SITE=${2:?--site needs a file}; shift 2 ;;
 	--listen) LISTEN=${2:?--listen needs an address}; shift 2 ;;
 	--rebuild) REBUILD=1; shift ;;
 	--new-cert) NEWCERT=1; shift ;;
+	--new-key) NEWCERT=1 NEWKEY=1; shift ;;
 	--dry-run) DRY=1; shift ;;
 	-h | --help) sed -n '2,/^set -euo/{/^set -euo/d;/^# shellcheck/d;p}' "$0"; exit 0 ;;
 	install | status) [ -z "$CMD" ] || { echo "one command only" >&2; exit 2; }; CMD=$1; shift ;;
@@ -96,10 +99,18 @@ cmd_install() {
 	install -d -m 0700 "$ETC" "$ETC/tls"
 	if [ "$NEWCERT" = 1 ] || [ ! -s "$ETC/tls/api.crt" ] || [ ! -s "$ETC/tls/api.key" ]; then
 		umask 077
-		openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj "/CN=easycore-epdg-api" \
-			-addext "subjectAltName=IP:$ip,DNS:$(hostname -f 2>/dev/null || hostname)" -keyout "$ETC/tls/api.key" -out "$ETC/tls/api.crt" 2>/dev/null
-		chmod 600 "$ETC/tls/api.key"
-		echo "made the certificate $ETC/tls/api.crt"
+		san="subjectAltName=IP:$ip,DNS:$(hostname -f 2>/dev/null || hostname)"
+		if [ "$NEWKEY" != 1 ] && [ -s "$ETC/tls/api.key" ] && openssl pkey -in "$ETC/tls/api.key" -noout 2>/dev/null; then
+			# The key stays: a renewed certificate is signed with it, so a pin on the key (SPKI) holds.
+			openssl req -x509 -new -key "$ETC/tls/api.key" -days 3650 -subj "/CN=easycore-epdg-api" -addext "$san" -out "$ETC/tls/api.crt.new" 2>/dev/null
+			mv -f "$ETC/tls/api.crt.new" "$ETC/tls/api.crt"
+			echo "signed the certificate $ETC/tls/api.crt again with the same key"
+		else
+			openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:prime256v1 -nodes -days 3650 -subj "/CN=easycore-epdg-api" \
+				-addext "$san" -keyout "$ETC/tls/api.key" -out "$ETC/tls/api.crt" 2>/dev/null
+			chmod 600 "$ETC/tls/api.key"
+			echo "made the certificate $ETC/tls/api.crt with a new key"
+		fi
 		NEWBIN=1
 	fi
 	ST=$(mktemp -d)

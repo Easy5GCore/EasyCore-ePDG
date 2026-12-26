@@ -289,7 +289,9 @@ HA pair:
 Phones authenticate with EAP-AKA and do not check the ePDG's certificate, but the ePDG does not start without one,
 and TS 33.402 8.2.4.3 needs `keyUsage digitalSignature` on it. `gen-certs.sh` makes a private CA and a certificate
 for `epdg.epc.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org` once. To use your own, put `ca.crt`, `epdg.crt` and
-`epdg.key` in `/opt/epdg/certs` before the first install.
+`epdg.key` in `/opt/epdg/certs` before the first install. Later, the owner installs its own with
+`PUT /api/v1/certs` (`{"ca", "certificate", "key", "confirm": true}`): the pair and the chain to the CA are checked, the
+digital-signature key usage is required, the old files are kept in `/opt/epdg/certs.bak-<time>` and the ePDG restarts.
 
 ## Management API
 
@@ -298,6 +300,18 @@ for `epdg.epc.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org` once. To use your own, put 
 service (`easycore-epdg-api.service`), HTTPS on the management address (`MGMT_IP`, port 8443) with a self-signed
 certificate made at install. It runs as root, because it drives this kit's scripts; it answers nobody but the owner.
 There are no users and no web UI. `deploy/api.sh status` shows the service, the certificate fingerprint and the owner.
+
+**The API's own certificate and key.** The certificate (self-signed, 3650 days) belongs to the API, not to the ePDG's
+IKEv2 side. EasyManager pins the node's **key** (SPKI, `spki` in `GET /api/v1/owner/nodes`), not just the certificate,
+so signing the certificate again keeps the pin: `sudo deploy/api.sh install --new-cert` signs the **same key** again
+(`--new-key` makes a new key, which the owner must pin again). To change the key without a root shell and without losing
+the owner, in two steps over the old, trusted connection: `POST /api/v1/tls/stage` makes the next key and certificate
+(`source` issue, or upload with `certificate` and `key`) and shows `next_spki` (also in `GET /api/v1/owner/nodes`); the
+owner records it and acknowledges it with `POST /api/v1/owner/pins/ack {"spki"}`; `POST /api/v1/tls/activate {"spki"}`
+serves it, refused with `409 tls.not_acknowledged` before the acknowledgement unless `"force": true` (then the owner
+stops trusting the node until it pins it again, and the answer says so). `GET /api/v1/tls` shows what is served and
+staged; `DELETE /api/v1/tls/stage` drops a stage. The old key is refused by the owner once it has seen the new one served.
+EasyManager does all of this in one call: `POST /api/v1/cluster/pins/roll {"node": "epdg-a", "activate": true}`.
 
 **Claim it** (the node shows a one-use code, EasyManager claims with it, the protocol is EasyCore-HA's `ownerclaim`):
 

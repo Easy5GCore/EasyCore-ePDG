@@ -554,11 +554,20 @@ func (s *Server) ownerNodes(w http.ResponseWriter, r *http.Request) {
 	}
 	site, _ := s.readSite()
 	fp, _ := s.certFingerprint()
+	var ownSPKI, nextSPKI, nextFP string
+	if v, err := s.tlsView(); err == nil {
+		ownSPKI, nextSPKI, nextFP = v.Certificate.SPKI, v.Certificate.NextSPKI, v.Certificate.NextFingerprint
+	}
 	type node struct {
 		Letter      string `json:"letter"`
 		Name        string `json:"name"`
 		URL         string `json:"url"`
 		Fingerprint string `json:"fingerprint,omitempty"`
+		// SPKI is the SHA-256 of the node's API public key: pin it, it survives certificate renewals. NextSPKI is a staged key
+		// (POST /tls/stage), not served yet.
+		SPKI            string `json:"spki,omitempty"`
+		NextSPKI        string `json:"next_spki,omitempty"`
+		NextFingerprint string `json:"next_fingerprint,omitempty"`
 		// FingerprintSource says how a node's fingerprint is known: "own" (this node's certificate) or "probe"
 		// (the peer's, read by a TLS handshake with its management address; EasyManager compares it with its pin).
 		FingerprintSource string `json:"fingerprint_source,omitempty"`
@@ -572,14 +581,14 @@ func (s *Server) ownerNodes(w http.ResponseWriter, r *http.Request) {
 	self := site["NODE_ID"]
 	nodes := []node{}
 	if self != "" {
-		me := node{Letter: self, Name: site["NODE_NAME"], URL: "https://" + net.JoinHostPort(site["MGMT_IP"], port), Fingerprint: fp, FingerprintSource: "own", Self: true}
+		me := node{Letter: self, Name: site["NODE_NAME"], URL: "https://" + net.JoinHostPort(site["MGMT_IP"], port), Fingerprint: fp, SPKI: ownSPKI, NextSPKI: nextSPKI, NextFingerprint: nextFP, FingerprintSource: "own", Self: true}
 		peer := node{Letter: map[string]string{"a": "b", "b": "a"}[self], Name: site["PEER_NODE_NAME"], URL: "https://" + net.JoinHostPort(site["PEER_MGMT_IP"], port)}
 		if site["PEER_MGMT_IP"] != "" {
-			pfp, perr := s.peerFingerprint(r.Context(), net.JoinHostPort(site["PEER_MGMT_IP"], port))
+			pfp, psp, perr := s.peerPins(r.Context(), net.JoinHostPort(site["PEER_MGMT_IP"], port))
 			if perr != nil {
 				peer.FingerprintError = perr.Error()
 			} else {
-				peer.Fingerprint, peer.FingerprintSource = pfp, "probe"
+				peer.Fingerprint, peer.SPKI, peer.FingerprintSource = pfp, psp, "probe"
 			}
 		}
 		nodes = append(nodes, me, peer)
@@ -587,30 +596,35 @@ func (s *Server) ownerNodes(w http.ResponseWriter, r *http.Request) {
 			nodes[0], nodes[1] = peer, me
 		}
 	} else {
-		nodes = append(nodes, node{Letter: "a", Name: site["NODE_NAME"], URL: "https://" + s.cfg.Listen, Fingerprint: fp, FingerprintSource: "own", Self: true})
+		nodes = append(nodes, node{Letter: "a", Name: site["NODE_NAME"], URL: "https://" + s.cfg.Listen, Fingerprint: fp, SPKI: ownSPKI, NextSPKI: nextSPKI, NextFingerprint: nextFP, FingerprintSource: "own", Self: true})
 	}
 	s.json(w, 200, map[string]any{"nodes": nodes})
 }
 
-// peerFingerprint is the SHA-256 fingerprint of the certificate the peer's API presents at addr (a TLS handshake
-// only: nothing is sent). It is not authenticated by itself: EasyManager compares it with the pin it holds.
-func (s *Server) peerFingerprint(ctx context.Context, addr string) (string, error) {
+// peerPins is the leaf fingerprint and the key (SPKI) of the certificate the peer's API presents at addr (a TLS
+// handshake only: nothing is sent). They are not authenticated by themselves: EasyManager compares them with its pin.
+func (s *Server) peerPins(ctx context.Context, addr string) (fp, spki string, err error) {
 	if s.probe != nil {
-		return s.probe(ctx, addr)
+		fp, err = s.probe(ctx, addr)
+		return fp, "", err
 	}
+	return peerHandshake(ctx, addr)
+}
+
+func peerHandshake(ctx context.Context, addr string) (string, string, error) {
 	d := tls.Dialer{NetDialer: &net.Dialer{Timeout: 3 * time.Second}, Config: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}} //nolint:gosec // only the leaf's fingerprint is read
 	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
 	defer cancel()
 	c, err := d.DialContext(cctx, "tcp", addr)
 	if err != nil {
-		return "", fmt.Errorf("the peer's API does not answer: %w", err)
+		return "", "", fmt.Errorf("the peer's API does not answer: %w", err)
 	}
 	defer c.Close()
 	cs := c.(*tls.Conn).ConnectionState()
 	if len(cs.PeerCertificates) == 0 {
-		return "", errors.New("the peer presented no certificate")
+		return "", "", errors.New("the peer presented no certificate")
 	}
-	return ownerclaim.Fingerprint(cs.PeerCertificates[0].Raw), nil
+	return ownerclaim.Fingerprint(cs.PeerCertificates[0].Raw), spkiOf(cs.PeerCertificates[0]), nil
 }
 
 // ---- rate limits (in memory)
