@@ -40,6 +40,9 @@ type Rule struct {
 type BaseRule struct {
 	Rule
 	Management bool `json:"management,omitempty"`
+	// Iface, when set, makes the rule "accept everything arriving on this interface" (the pair link, ha0); Proto and
+	// Ports are then ignored.
+	Iface string `json:"iface,omitempty"`
 }
 
 // Firewall is the operator's setting.
@@ -56,6 +59,18 @@ var (
 	portRe  = regexp.MustCompile(`^[0-9]{1,5}(-[0-9]{1,5})?$`)
 	nameRe  = regexp.MustCompile(`^[A-Za-z0-9 ._-]{0,40}$`)
 )
+
+func (b BaseRule) validate() error {
+	if b.Iface != "" {
+		if !ifaceRe.MatchString(b.Iface) {
+			return fmt.Errorf("%q is not an interface name", b.Iface)
+		}
+		return nil
+	}
+	return b.Rule.validate()
+}
+
+var ifaceRe = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9._-]{0,14}$`)
 
 func (r Rule) validate() error {
 	if !protoOK[r.Proto] {
@@ -186,6 +201,11 @@ func (f Firewall) Render(base []BaseRule) ([]File, error) {
 	if err := f.Validate(); err != nil {
 		return nil, err
 	}
+	for i, r := range base {
+		if err := r.validate(); err != nil {
+			return nil, fmt.Errorf("base rule %d: %w", i, err)
+		}
+	}
 	var b strings.Builder
 	b.WriteString(Header)
 	fmt.Fprintf(&b, "# Mode: %s. One table (%s); nothing else on the host is touched.\n", f.Mode, FirewallTable)
@@ -197,6 +217,10 @@ func (f Firewall) Render(base []BaseRule) ([]File, error) {
 		sorted := append([]BaseRule(nil), base...)
 		sort.SliceStable(sorted, func(i, j int) bool { return sorted[i].Name < sorted[j].Name })
 		for _, r := range sorted {
+			if r.Iface != "" {
+				b.WriteString("\t\tiifname \"" + r.Iface + "\" accept" + commentOf(r.Name) + "\n")
+				continue
+			}
 			var from []string
 			if r.Management && f.Mode == FirewallScoped {
 				from = f.ManagementFrom

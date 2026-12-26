@@ -7,8 +7,6 @@
 // moves into EasyCore-HA's oscfg with the next release; TestSameAsPeer-style drift is avoided by changing both.
 package oscfgx
 
-import "errors"
-
 // Header is the first line of every rendered file.
 const Header = "# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.\n"
 
@@ -23,5 +21,3 @@ type File struct {
 type Cmd struct {
 	Argv []string `json:"argv"`
 }
-
-var errNoNewline = errors.New("must not contain a line break")
