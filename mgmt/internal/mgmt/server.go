@@ -1,0 +1,163 @@
+package mgmt
+
+import (
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"log/slog"
+	"net/http"
+	"sync"
+	"time"
+
+	"github.com/Easy5GCore/EasyCore-HA/ownerclaim"
+)
+
+// Server is the management API.
+type Server struct {
+	cfg     Config
+	run     Runner
+	jobs    *Jobs
+	audit   *Audit
+	log     *slog.Logger
+	claimMu sync.Mutex
+	rlMu    sync.Mutex
+	rl      map[string]bucket
+	netMu   sync.Mutex
+	pend    *pendingNet
+}
+
+// New makes a server. run nil runs commands on the host.
+func New(cfg Config, run Runner, log *slog.Logger) *Server {
+	cfg = cfg.Defaults()
+	if run == nil {
+		run = ExecRunner{}
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+	a := NewAudit(cfg.AuditLog, cfg.Now)
+	s := &Server{cfg: cfg, run: run, audit: a, log: log, rl: map[string]bucket{}}
+	s.jobs = NewJobs(cfg.Now, a)
+	return s
+}
+
+// Handler is the API.
+func (s *Server) Handler() http.Handler {
+	m := http.NewServeMux()
+	own := func(f func(http.ResponseWriter, *http.Request, *Owner)) http.HandlerFunc {
+		return func(w http.ResponseWriter, r *http.Request) {
+			if o := s.authOwner(w, r); o != nil {
+				f(w, r, o)
+			}
+		}
+	}
+	m.HandleFunc("GET /api/v1/health", func(w http.ResponseWriter, r *http.Request) {
+		s.json(w, 200, map[string]any{"ok": true, "product": Spec.Product, "version": Version})
+	})
+	m.HandleFunc("POST "+Spec.PathHello, s.hello)
+	m.HandleFunc("POST "+Spec.PathClaim, s.claim)
+	m.HandleFunc("GET /api/v1/owner", s.getOwner)
+	m.HandleFunc("POST /api/v1/owner/code", s.postCode)
+	m.HandleFunc("PUT /api/v1/owner", s.putOwner)
+	m.HandleFunc("POST /api/v1/owner/rotate", s.rotate)
+	m.HandleFunc("POST /api/v1/owner/release", s.release)
+	m.HandleFunc("GET /api/v1/owner/nodes", s.ownerNodes)
+
+	m.HandleFunc("GET /api/v1/status", own(s.status))
+	m.HandleFunc("GET /api/v1/version", own(s.version))
+	m.HandleFunc("GET /api/v1/jobs", own(s.listJobs))
+	m.HandleFunc("GET /api/v1/jobs/{id}", own(s.getJob))
+	m.HandleFunc("GET /api/v1/settings", own(s.getSettings))
+	m.HandleFunc("PUT /api/v1/settings", own(s.putSettings))
+	m.HandleFunc("POST /api/v1/settings/apply", own(s.applySettings))
+	m.HandleFunc("POST /api/v1/settings/confirm", own(s.confirmNetwork))
+	m.HandleFunc("POST /api/v1/settings/revert", own(s.revertNetwork))
+	m.HandleFunc("GET /api/v1/services", own(s.services))
+	m.HandleFunc("POST /api/v1/services/{name}/restart", own(s.restartService))
+	m.HandleFunc("GET /api/v1/logs", own(s.logs))
+	m.HandleFunc("POST /api/v1/backups/full", own(s.backup))
+	m.HandleFunc("POST /api/v1/restore", own(s.restore))
+	m.HandleFunc("GET /api/v1/ha", own(s.haGet))
+	m.HandleFunc("POST /api/v1/ha/switchover", own(s.haSwitchover))
+	m.HandleFunc("POST /api/v1/ha/maintenance", own(s.haMaintenance))
+	m.HandleFunc("POST /api/v1/upgrade", own(s.upgrade))
+	m.HandleFunc("GET /api/v1/certs", own(s.certs))
+	m.HandleFunc("POST /api/v1/certs/regenerate", own(s.certsRegenerate))
+	return s.recoverer(m)
+}
+
+func (s *Server) recoverer(h http.Handler) http.Handler {
+	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		defer func() {
+			if e := recover(); e != nil {
+				s.log.Error("panic", "err", e)
+				s.problem(w, 500, "internal", "internal error")
+			}
+		}()
+		h.ServeHTTP(w, r)
+	})
+}
+
+// Serve listens on cfg.Listen with the API certificate until ctx ends.
+func (s *Server) Serve(ctx context.Context) error {
+	cert, err := tls.LoadX509KeyPair(s.cfg.certFile(), s.cfg.keyFile())
+	if err != nil {
+		return fmt.Errorf("the API certificate (deploy/api.sh install makes it): %w", err)
+	}
+	srv := &http.Server{Addr: s.cfg.Listen, Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
+		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}}
+	s.resumePending()
+	go func() {
+		<-ctx.Done()
+		sc, c := context.WithTimeout(context.Background(), 5*time.Second)
+		defer c()
+		_ = srv.Shutdown(sc)
+	}()
+	s.log.Info("easycore-epdg-api listening", "addr", s.cfg.Listen, "version", Version)
+	if err := srv.ListenAndServeTLS("", ""); !errors.Is(err, http.ErrServerClosed) {
+		return err
+	}
+	return nil
+}
+
+// ---- answers
+
+func (s *Server) json(w http.ResponseWriter, code int, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	w.WriteHeader(code)
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+// problem is an error answer (the shape the other Easy products use: detail and code).
+func (s *Server) problem(w http.ResponseWriter, status int, code, detail string) {
+	w.Header().Set("Content-Type", "application/problem+json")
+	w.WriteHeader(status)
+	_ = json.NewEncoder(w).Encode(map[string]any{"title": http.StatusText(status), "status": status, "code": code, "detail": detail})
+}
+
+func (s *Server) fail(w http.ResponseWriter, err error) {
+	s.log.Error("request failed", "err", err)
+	s.problem(w, 500, "internal", err.Error())
+}
+
+func (s *Server) protoErr(w http.ResponseWriter, err error) {
+	var pe *ownerclaim.Error
+	if errors.As(err, &pe) {
+		e := Spec.Err(pe)
+		s.problem(w, e.Status, e.Code, e.Msg)
+		return
+	}
+	s.problem(w, 400, "owner.bad", err.Error())
+}
+
+func (s *Server) decode(w http.ResponseWriter, r *http.Request, v any) bool {
+	dec := json.NewDecoder(io.LimitReader(r.Body, 1<<20))
+	if err := dec.Decode(v); err != nil {
+		s.problem(w, 400, "body", "the request body is not valid JSON: "+err.Error())
+		return false
+	}
+	return true
+}

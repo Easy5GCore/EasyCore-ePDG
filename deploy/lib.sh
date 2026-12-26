@@ -8,6 +8,27 @@ PREFIX=${PREFIX:-/opt/epdg}
 die() { echo "$PROG: $*" >&2; exit 1; }
 say() { echo "== $*"; }
 
+# --- ownership: when EasyManager owns this node (/etc/easycore-epdg/owner.json, written by easycore-epdg-api when
+# an owner claims it), the scripts that change the host refuse, so a hand run cannot undo what the owner set.
+# EasyManager's API runs them with EASYCORE_MANAGED_BY=easymanager. Read-only runs (--dry-run, --print, status) and
+# backup.sh are never blocked. This is a guard against mistakes, not a security boundary: root can always
+# release the owner (--release-owner, or easycore-epdg-api owner-release).
+OWNER_FILE=${OWNER_FILE:-/etc/easycore-epdg/owner.json}
+RELEASE_OWNER=${RELEASE_OWNER:-0}
+owner_field() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" "$OWNER_FILE" | head -n 1; }
+owner_guard() {
+	[ -e "$OWNER_FILE" ] || return 0
+	[ "${EASYCORE_MANAGED_BY:-}" != easymanager ] || return 0
+	if [ "$RELEASE_OWNER" = 1 ]; then
+		[ "$(id -u)" = 0 ] || die "--release-owner needs root"
+		echo "$PROG: releasing the owner $(owner_field manager_name) ($(owner_field manager_url)): this node is standalone again" >&2
+		logger -t easycore-epdg-kit -p authpriv.notice "owner released by $PROG --release-owner (was $(owner_field manager_name))" 2>/dev/null || true
+		rm -f "$OWNER_FILE"
+		return 0
+	fi
+	die "Managed by EasyManager $(owner_field manager_name) ($(owner_field manager_url)). Make this change there, or run with --release-owner as root to take the ePDG back."
+}
+
 # --- the site file: KEY=VALUE lines, only the known keys (it is read, never executed)
 SITE_KEYS="EPDG_IP AAA_IP PGW_GTPC_IP MCC MNC XDP_IF XDP_MODE
  NODE_NAME TRANSIT_IF TRANSIT_IP TRANSIT_PREFIX TRANSIT_GW TRANSIT_MTU OSPF_AREA OSPF_IMPORT_NETS OSPF_DENY_NETS

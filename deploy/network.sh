@@ -9,6 +9,7 @@
 #                the routes on the active node), and NODE_LOOPBACK is required
 #   --adopt      take over files this kit never wrote (a host set up by hand): each is replaced and kept as
 #                <file>.pre-kit. Files the kit wrote and you edited since are still kept
+#   --release-owner  as root: take this host back from EasyManager (see deploy/README.md "Management API")
 #   --dry-run    show how the rendered files differ from the installed ones; change nothing
 #   --print      print the rendered files (implies --dry-run, no root needed)
 #   --out DIR    write the rendered files under DIR at their target paths (implies --dry-run)
@@ -41,6 +42,7 @@ while [ $# -gt 0 ]; do
 	--ha) HA=1; shift ;;
 	--adopt) ADOPT=1; shift ;;
 	--dry-run) DRY=1; shift ;;
+	--release-owner) RELEASE_OWNER=1; shift ;;
 	--print) DRY=1 PRINT=1; shift ;;
 	--out) OUT=${2:?--out needs a directory}; DRY=1; shift 2 ;;
 	-h | --help) sed -n '2,/^set -euo/{/^set -euo/d;/^# shellcheck/d;p}' "$0"; exit 0 ;;
@@ -49,6 +51,7 @@ while [ $# -gt 0 ]; do
 done
 # shellcheck source=lib.sh
 . "$D/lib.sh"
+[ "$DRY" = 1 ] || owner_guard
 [ "$(id -u)" = 0 ] || [ "$DRY" = 1 ] || die "run as root"
 [ -f "$SITE" ] || die "no site file $SITE (copy deploy/site.env.example there and fill it in)"
 read_site "$SITE"

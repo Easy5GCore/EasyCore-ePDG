@@ -32,6 +32,8 @@ Phone ── SWu (IKEv2, EAP-AKA, IPsec) ──▶ epdg ── S2b (GTPv2-C, GTP
 | `network.sh` | The L3 host network from the site file: transit NIC, service /32s, policy routing, FRR with OSPF. |
 | `pair.sh` | The HA pair: the keys, the controller (EasyCore-HA, pinned in `pair.pin`), the pair link `ha0` and the controller's configuration. |
 | `backup.sh`, `restore.sh` | An age-encrypted backup of the host, and what `install.sh --restore` does with it. |
+| `api.sh` | Builds and installs the management API (`easycore-epdg-api`, source in `mgmt/`): see "Management API". |
+| `tests/guard.sh` | Tests the owner guard (no root needed). |
 | `lib.sh`, `agerun.sh` | Shared helpers (site file, the hand-edit rule, age with a passphrase file). Sourced, never run. |
 | `compose.yml.in` | The compose file (`/opt/epdg/compose.yml`). |
 | `epdg.yaml.in` | The ePDG's configuration (`/opt/epdg/epdg/epdg.yaml`). |
@@ -254,6 +256,54 @@ Phones authenticate with EAP-AKA and do not check the ePDG's certificate, but th
 and TS 33.402 8.2.4.3 needs `keyUsage digitalSignature` on it. `gen-certs.sh` makes a private CA and a certificate
 for `epdg.epc.mnc<MNC>.mcc<MCC>.pub.3gppnetwork.org` once. To use your own, put `ca.crt`, `epdg.crt` and
 `epdg.key` in `/opt/epdg/certs` before the first install.
+
+## Management API
+
+`easycore-epdg-api` is the door EasyManager owns this ePDG through, the same way it owns the packet core and EasyIMS.
+`install.sh` installs it (`deploy/api.sh install`; skip it with `--no-api`): a Go daemon built from `mgmt/`, a systemd
+service (`easycore-epdg-api.service`), HTTPS on the management address (`MGMT_IP`, port 8443) with a self-signed
+certificate made at install. It runs as root, because it drives this kit's scripts; it answers nobody but the owner.
+There are no users and no web UI. `deploy/api.sh status` shows the service, the certificate fingerprint and the owner.
+
+**Claim it** (the node shows a one-use code, EasyManager claims with it, the protocol is EasyCore-HA's `ownerclaim`):
+
+```sh
+sudo deploy/api.sh status                  # note the certificate fingerprint (SHA-256)
+sudo easycore-epdg-api owner-code          # the code, valid 1 hour, one use
+```
+
+In EasyManager, Cluster, Adopt and Own, ePDG: give the node's URL (`https://192.0.2.101:8443`), confirm the fingerprint,
+paste the code. **Each node of a pair is claimed with its own code** (no owner record is copied between the nodes: a
+claim on one node never depends on the other being up). A pair is owned when both are; with one it is "Partly Owned".
+
+The owner record is `/etc/easycore-epdg/owner.json` (root, 0600): the manager's name and URL, its certificate
+fingerprint, its node list, and the SHA-256 of the owner token. The token is never stored on the node.
+
+**While an owner exists** the scripts that change the host (`install.sh`, `network.sh`, `pair.sh keys|controller|render|init`,
+and so `install.sh --restore`) refuse with "Managed by EasyManager <name> (<url>). Make this change there, or run with
+`--release-owner` as root to take the ePDG back." Read-only runs (`--dry-run`, `--print`, `pair.sh status`) and
+`backup.sh` are never blocked. The API runs the scripts with `EASYCORE_MANAGED_BY=easymanager`, which the guard accepts.
+This is a guard against mistakes, not a security boundary: root can always release the owner, with `--release-owner`
+or `easycore-epdg-api owner-release` (audited to syslog and the API's audit log). Run `deploy/tests/guard.sh` to test it.
+
+**What the API does** (every call needs the owner token; every write is audited to `/var/log/easycore-epdg/api-audit.jsonl`
+and syslog, runs one at a time as a job, and `GET /api/v1/jobs/{id}` has its log tail):
+
+| Call | What |
+| --- | --- |
+| `GET /api/v1/status`, `/version` | Node, pair role, `easycore-ha` status, units, the stack's own read-only API (TCP 8080), kit commit, owner |
+| `GET`, `PUT /api/v1/settings` | The whole site file as a typed model, validated; changes are written in place (comments stay). A key edited by hand since the API's last write is never changed unless `accept_hand_edits` is sent |
+| `POST /api/v1/settings/apply`, `/confirm`, `/revert` | Runs `network.sh`, `install.sh` and `pair.sh render` in the managed mode, as a job (`dry_run` shows the diff). A network change arms a 120 s confirm: without `confirm`, the previous settings come back. Files the kit kept (`<file>.new`) are reported |
+| `GET /api/v1/services`, `POST /services/{name}/restart`, `GET /logs` | The kit's systemd units and compose containers; restart only those; journald and container logs |
+| `POST /api/v1/backups/full` | Runs `backup.sh` with a passphrase from the request and streams the age file |
+| `POST /api/v1/restore` | Upload and passphrase, run as a job through `install.sh --restore` |
+| `GET /api/v1/ha`, `POST /ha/switchover`, `POST /ha/maintenance` | `easycore-ha` status and `check`, the pair link; a switchover from the active node (the packet core keeps its own switchover key and path, so Make Active also works from every core diagram); maintenance on or off |
+| `POST /api/v1/upgrade` | `ref` + `expected_commit` fetched from github.com/Easy5GCore/EasyCore-ePDG, or an uploaded git bundle with its sha256; then the documented upgrade (`install.sh`, `pair.sh controller`, `pair.sh render`) as a job. A pair is upgraded active first, then Make Active, then the other node, which EasyManager orchestrates |
+| `GET /api/v1/certs`, `POST /certs/regenerate` | The ePDG and AAA certificates and their expiry; new ones through `gen-certs.sh` |
+| `GET`, `PUT`, `POST /api/v1/owner...` | The owner record, rotate the token, release |
+
+The API's own state: `/etc/easycore-epdg` (owner, certificate) and `/var/lib/easycore-epdg-api` (settings bases, the
+pending network revert). Documentation addresses only: `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`.
 
 ## Notes
 
