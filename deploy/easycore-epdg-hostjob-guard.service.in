@@ -1,0 +1,22 @@
+# The boot guard of the ePDG API's OS-settings changes (deploy/api.sh installs it). A management NIC, firewall or SSH
+# access change waits 120 s for its confirm, and a transient revert timer undoes it when the confirm does not come.
+# Transient timers do not survive a reboot, so a node that rebooted (or lost power) inside the window would keep an
+# unconfirmed change: this oneshot runs first at boot and reverts every change that was applied but never confirmed,
+# before systemd-networkd, the firewall and sshd start, and settles the reboot and shutdown jobs that ended with the host.
+[Unit]
+Description=EasyCore ePDG: revert unconfirmed OS-settings changes
+Documentation=https://github.com/Easy5GCore/EasyCore-ePDG/tree/main/deploy
+DefaultDependencies=no
+After=local-fs.target
+Before=network-pre.target systemd-networkd.service systemd-resolved.service easycore-firewall.service ssh.service ssh.socket easycore-epdg-api.service
+Wants=network-pre.target
+
+[Service]
+Type=oneshot
+EnvironmentFile=-/etc/easycore-epdg/api.env
+ExecStart=@BIN@ hostjob guard
+RemainAfterExit=yes
+TimeoutStartSec=60
+
+[Install]
+WantedBy=sysinit.target

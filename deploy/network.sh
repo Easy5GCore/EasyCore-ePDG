@@ -66,6 +66,17 @@ need_ipv4 EPDG_IP AAA_IP TRANSIT_IP TRANSIT_GW
 for k in OSPF_IMPORT_NETS OSPF_DENY_NETS WIFI_ROUTES; do
 	for n in ${!k}; do cidr4 "$n" || die "$k in $SITE: '$n' is not a network in CIDR form"; done
 done
+# OSPF on the transit link: an MD5 key (the same on every router of the link) and the timers; all optional.
+[ -z "$OSPF_AUTH_KEY" ] || [[ $OSPF_AUTH_KEY =~ ^[A-Za-z0-9._+/=@%^~:,-]{1,16}$ ]] || die "OSPF_AUTH_KEY must be 1 to 16 characters (letters, digits and . _ + / = @ % ^ ~ : , -)"
+for k in OSPF_HELLO OSPF_DEAD OSPF_COST; do
+	[ -z "${!k}" ] || [[ ${!k} =~ ^[0-9]{1,5}$ ]] || die "$k must be a number: '${!k}'"
+done
+[ -z "$OSPF_HELLO" ] || { [ "$OSPF_HELLO" -ge 1 ] && [ "$OSPF_HELLO" -le 65535 ]; } || die "OSPF_HELLO must be 1 to 65535 seconds: '$OSPF_HELLO'"
+[ -z "$OSPF_DEAD" ] || { [ "$OSPF_DEAD" -ge 1 ] && [ "$OSPF_DEAD" -le 65535 ]; } || die "OSPF_DEAD must be 1 to 65535 seconds: '$OSPF_DEAD'"
+[ -z "$OSPF_COST" ] || { [ "$OSPF_COST" -ge 1 ] && [ "$OSPF_COST" -le 65535 ]; } || die "OSPF_COST must be 1 to 65535: '$OSPF_COST'"
+if [ -n "$OSPF_HELLO$OSPF_DEAD" ]; then
+	[ "${OSPF_DEAD:-40}" -gt "${OSPF_HELLO:-10}" ] || die "OSPF_DEAD (${OSPF_DEAD:-40}) must be longer than OSPF_HELLO (${OSPF_HELLO:-10}); the defaults are 40 and 10"
+fi
 for n in $SERVICE_IPS_EXTRA; do ipv4 "$n" || die "SERVICE_IPS_EXTRA in $SITE: '$n' is not an IPv4 address"; done
 if [ -n "$NODE_LOOPBACK" ]; then need_ipv4 NODE_LOOPBACK; fi
 if [ "$HA" = 1 ]; then need_set NODE_LOOPBACK; fi
@@ -125,8 +136,8 @@ if [ -n "$TRANSIT_MTU" ]; then
 	} >"$ST/transit-mtu.conf"
 fi
 {
-	echo "! EasyCore ePDG, $NODE_NAME (deploy/network.sh). OSPF area $OSPF_AREA on transit ($T), no auth, default"
-	echo "! timers, broadcast. Announced: only the service /32s and this node's loopback. Never management."
+	echo "! EasyCore ePDG, $NODE_NAME (deploy/network.sh). OSPF area $OSPF_AREA on transit ($T), broadcast;"
+	echo "! authentication and timers only when OSPF_AUTH_KEY, OSPF_HELLO, OSPF_DEAD and OSPF_COST are set. Announced: only the service /32s and this node's loopback. Never management."
 	cat <<'X'
 frr defaults traditional
 X
@@ -148,6 +159,13 @@ X
 	printf 'route-map OSPF-IMPORT deny 30\nexit\n!\nip protocol ospf route-map OSPF-IMPORT\n'
 	printf 'interface %s\n ip ospf area %s\n' "$T" "$OSPF_AREA"
 	[ -z "$TRANSIT_MTU" ] || echo " ip ospf mtu-ignore"
+	if [ -n "$OSPF_AUTH_KEY" ]; then
+		# --print shows the file on a terminal or in a job log: never the key
+		printf ' ip ospf authentication message-digest\n ip ospf message-digest-key 1 md5 %s\n' "$([ "$PRINT" = 1 ] && echo '********' || echo "$OSPF_AUTH_KEY")"
+	fi
+	[ -z "$OSPF_HELLO" ] || echo " ip ospf hello-interval $OSPF_HELLO"
+	[ -z "$OSPF_DEAD" ] || echo " ip ospf dead-interval $OSPF_DEAD"
+	[ -z "$OSPF_COST" ] || echo " ip ospf cost $OSPF_COST"
 	printf ' ip ospf network broadcast\n ip ospf priority 0\nexit\n!\n'
 	printf 'interface svc0\n ip ospf area %s\n ip ospf passive\nexit\n!\n' "$OSPF_AREA"
 	if [ -n "$NODE_LOOPBACK" ]; then printf 'interface dummy-node\n ip ospf area %s\n ip ospf passive\nexit\n!\n' "$OSPF_AREA"; fi

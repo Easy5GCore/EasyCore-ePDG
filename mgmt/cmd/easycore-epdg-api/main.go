@@ -8,6 +8,7 @@
 //	easycore-epdg-api merge-overrides KIND RENDERED OVERRIDES  merge the stack settings overrides into a rendered file (install.sh)
 //	easycore-epdg-api bundle-manifest DIR VERSION COMMIT [MIN_UPGRADE_FROM]  write DIR/release.json (make bundle)
 //	easycore-epdg-api bundle-sign DIR KEY_FILE                write DIR/release.sig, the signature of release.json
+//	easycore-epdg-api hostjob run|revert|confirm ID | process | guard | reconcile   the OS-settings jobs (revert timer, detached units, boot guard)
 //	easycore-epdg-api version
 package main
 
@@ -78,6 +79,11 @@ func main() {
 	if cmd == "version" {
 		fmt.Println(mgmt.Version)
 		return
+	}
+	if cmd == "hostjob" { // hostjob run|revert|confirm ID | process | guard | reconcile (the revert timer, detached jobs, boot guard)
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		defer stop()
+		os.Exit(mgmt.HostJobCLI(ctx, cfg, fs.Args(), os.Stdout))
 	}
 	s := mgmt.New(cfg, nil, slog.New(slog.NewTextHandler(os.Stderr, nil)))
 	switch cmd {

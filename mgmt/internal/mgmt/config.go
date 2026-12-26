@@ -39,6 +39,12 @@ type Config struct {
 	// AdminBase is the ePDG admin API's base URL (tests set it); empty: http://EPDG_IP:<api.listen_port>.
 	AdminBase string
 	Now       func() time.Time
+	// Bin is this binary's installed path: the revert timer and the detached jobs run "<Bin> hostjob ..." (default
+	// /usr/local/bin/easycore-epdg-api).
+	Bin string
+	// OSConfirmWindow is how long a management NIC, firewall or SSH access change waits for its confirm (default 120 s;
+	// at least 5 s).
+	OSConfirmWindow time.Duration
 	// Releases is where verified release bundles are staged (default <State>/releases), ReleaseKeys the trusted
 	// release public keys (default <Etc>/release-keys.d).
 	Releases    string
@@ -65,6 +71,9 @@ func (c Config) Defaults() Config {
 	d(&c.HAPairKey, "/etc/epdg/ha/pair.key")
 	if c.PreseedExtra == nil {
 		c.PreseedExtra = []string{"/var/lib/cloud/instance/user-data.txt*", "/var/lib/cloud/instances/*/user-data.txt*"}
+	}
+	if c.OSConfirmWindow == 0 {
+		c.OSConfirmWindow = 120 * time.Second
 	}
 	if c.ConfirmWindow == 0 {
 		c.ConfirmWindow = 120 * time.Second
