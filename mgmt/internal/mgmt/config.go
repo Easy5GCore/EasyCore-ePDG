@@ -1,0 +1,82 @@
+// Package mgmt is the ePDG kit's management API: the daemon easycore-epdg-api.
+// It is owned by one EasyManager (the same owner claim the packet core and
+// EasyIMS use, EasyCore-HA's ownerclaim) and drives the kit's own scripts
+// (deploy/*.sh) as serialised, audited jobs. It has no web UI and no users:
+// the owner token is the only credential, and the one-use owner code is made
+// on the node by root.
+package mgmt
+
+import (
+	"os"
+	"path/filepath"
+	"time"
+)
+
+// Version is set at build time (-ldflags -X).
+var Version = "dev"
+
+// Config is where the daemon finds the kit and keeps its state. The zero
+// value of each field takes the default (Defaults).
+type Config struct {
+	Listen   string // management address and port ("192.0.2.101:8443")
+	Kit      string // the checkout of EasyCore-ePDG whose deploy/*.sh are run
+	Etc      string // /etc/easycore-epdg: owner.json, offer.json, tls
+	State    string // /var/lib/easycore-epdg-api: jobs scratch, settings bases, pending revert
+	Prefix   string // /opt/epdg
+	Site     string // /etc/epdg/site.env
+	AuditLog string // /var/log/easycore-epdg/api-audit.jsonl
+	// ConfirmWindow is how long a network change waits for a confirm.
+	ConfirmWindow time.Duration
+	Now           func() time.Time
+}
+
+// Defaults fills what is empty.
+func (c Config) Defaults() Config {
+	d := func(p *string, v string) {
+		if *p == "" {
+			*p = v
+		}
+	}
+	d(&c.Etc, "/etc/easycore-epdg")
+	d(&c.State, "/var/lib/easycore-epdg-api")
+	d(&c.Prefix, "/opt/epdg")
+	d(&c.Site, "/etc/epdg/site.env")
+	d(&c.AuditLog, "/var/log/easycore-epdg/api-audit.jsonl")
+	if c.ConfirmWindow == 0 {
+		c.ConfirmWindow = 120 * time.Second
+	}
+	if c.Now == nil {
+		c.Now = time.Now
+	}
+	return c
+}
+
+func (c Config) deploy(script string) string { return filepath.Join(c.Kit, "deploy", script) }
+func (c Config) ownerFile() string           { return filepath.Join(c.Etc, "owner.json") }
+func (c Config) offerFile() string           { return filepath.Join(c.Etc, "offer.json") }
+func (c Config) certFile() string            { return filepath.Join(c.Etc, "tls", "api.crt") }
+func (c Config) keyFile() string             { return filepath.Join(c.Etc, "tls", "api.key") }
+
+// writeFile writes atomically with the mode.
+func writeFile(path string, data []byte, mode os.FileMode) error {
+	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
+		return err
+	}
+	tmp, err := os.CreateTemp(filepath.Dir(path), ".tmp-")
+	if err != nil {
+		return err
+	}
+	defer os.Remove(tmp.Name())
+	if err := tmp.Chmod(mode); err != nil {
+		tmp.Close()
+		return err
+	}
+	if _, err := tmp.Write(data); err != nil {
+		tmp.Close()
+		return err
+	}
+	if err := tmp.Close(); err != nil {
+		return err
+	}
+	return os.Rename(tmp.Name(), path)
+}

@@ -1,0 +1,660 @@
+package mgmt
+
+import (
+	"bufio"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"net/http"
+	"net/netip"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"sync"
+	"time"
+)
+
+// Field describes one key of the kit's site file (deploy/site.env.example).
+type Field struct {
+	Key      string `json:"key"`
+	Group    string `json:"group" doc:"service, plmn, data plane, network, pair"`
+	Kind     string `json:"kind" doc:"ipv4, ipv4list, cidrlist, iface, int, enum, text, wgkey, plmn"`
+	Label    string `json:"label"`
+	Help     string `json:"help"`
+	Required bool   `json:"required"`
+	PerNode  bool   `json:"per_node"`
+	// Network keys change the host's network: applying them arms the 120 s confirm.
+	Network bool     `json:"network"`
+	Secret  bool     `json:"secret"`
+	Enum    []string `json:"enum,omitempty"`
+	Default string   `json:"default,omitempty"`
+}
+
+// Fields is the whole site-file model, in the file's order. site.env.example is the reference.
+var Fields = []Field{
+	{Key: "EPDG_IP", Group: "service", Kind: "ipv4", Label: "ePDG Service Address", Help: "IKE (SWu), S2b GTP-C and GTP-U, the SWm client and the read-only API (TCP 8080). On a pair, the floating address.", Required: true},
+	{Key: "AAA_IP", Group: "service", Kind: "ipv4", Label: "AAA Service Address", Help: "Diameter on TCP 3868: SWm from the ePDG, SWx with the HSS, S6b from the PGW.", Required: true},
+	{Key: "PGW_GTPC_IP", Group: "service", Kind: "ipv4", Label: "Core SMF/PGW-C GTP-C Address", Help: "The S2b peer.", Required: true},
+	{Key: "MCC", Group: "plmn", Kind: "plmn", Label: "MCC", Help: "Home PLMN, 3 digits.", Required: true},
+	{Key: "MNC", Group: "plmn", Kind: "plmn", Label: "MNC", Help: "Home PLMN, 2 or 3 digits.", Required: true},
+	{Key: "XDP_IF", Group: "data plane", Kind: "iface", Label: "XDP Interface", Help: "The interface that carries IKE, ESP and GTP-U; the XDP data plane attaches here.", Required: true, PerNode: true},
+	{Key: "XDP_MODE", Group: "data plane", Kind: "enum", Enum: []string{"native", "generic"}, Label: "XDP Mode", Help: "Driver XDP (native) or generic.", Default: "native"},
+	{Key: "NODE_NAME", Group: "network", Kind: "text", Label: "Host Name", Help: "Also the FRR host name.", PerNode: true, Network: true},
+	{Key: "TRANSIT_IF", Group: "network", Kind: "iface", Label: "Transit Interface", Help: "The second NIC; the management NIC stays with your netplan.", PerNode: true, Network: true},
+	{Key: "TRANSIT_IP", Group: "network", Kind: "ipv4", Label: "Transit Address", PerNode: true, Network: true},
+	{Key: "TRANSIT_PREFIX", Group: "network", Kind: "int", Label: "Transit Prefix Length", Default: "24", Network: true},
+	{Key: "TRANSIT_GW", Group: "network", Kind: "ipv4", Label: "Transit Gateway", Network: true},
+	{Key: "TRANSIT_MTU", Group: "network", Kind: "int", Label: "Transit MTU", Help: "Only when the network is bigger than native XDP allows (virtio-net: 3000 or less).", Network: true},
+	{Key: "OSPF_AREA", Group: "network", Kind: "text", Label: "OSPF Area", Default: "0.0.0.0", Network: true},
+	{Key: "OSPF_IMPORT_NETS", Group: "network", Kind: "cidrlist", Label: "OSPF Import Networks", Help: "Networks whose /32s OSPF may install here. Space separated.", Network: true},
+	{Key: "OSPF_DENY_NETS", Group: "network", Kind: "cidrlist", Label: "OSPF Deny Networks", Help: "Networks OSPF must never install (UE pools).", Network: true},
+	{Key: "SERVICE_IPS_EXTRA", Group: "network", Kind: "ipv4list", Label: "Extra Service Addresses", Help: "More service /32s on svc0; they float with the pair.", Network: true},
+	{Key: "NODE_LOOPBACK", Group: "network", Kind: "ipv4", Label: "Node Loopback", Help: "This node's own /32, announced into OSPF. Required on a pair node.", PerNode: true, Network: true},
+	{Key: "WIFI_ROUTES", Group: "network", Kind: "cidrlist", Label: "Wi-Fi Routes", Help: "The phones' Wi-Fi networks, reached through the transit gateway.", Network: true},
+	{Key: "NODE_ID", Group: "pair", Kind: "enum", Enum: []string{"a", "b"}, Label: "Node Letter", Help: "Set on a pair node only.", PerNode: true},
+	{Key: "MGMT_IP", Group: "pair", Kind: "ipv4", Label: "Management Address", PerNode: true},
+	{Key: "LINK_IP", Group: "pair", Kind: "ipv4", Label: "Pair Link Address (ha0)", PerNode: true},
+	{Key: "UPSTREAM_RID", Group: "pair", Kind: "ipv4", Label: "Upstream Router ID", Help: "The OSPF router id of the upstream router.", PerNode: true},
+	{Key: "WG_PORT", Group: "pair", Kind: "int", Label: "WireGuard Port", Default: "51820", PerNode: true},
+	{Key: "PEER_NODE_NAME", Group: "pair", Kind: "text", Label: "Peer Host Name", PerNode: true},
+	{Key: "PEER_MGMT_IP", Group: "pair", Kind: "ipv4", Label: "Peer Management Address", PerNode: true},
+	{Key: "PEER_TRANSIT_IP", Group: "pair", Kind: "ipv4", Label: "Peer Transit Address", PerNode: true},
+	{Key: "PEER_LOOPBACK", Group: "pair", Kind: "ipv4", Label: "Peer Loopback", PerNode: true},
+	{Key: "PEER_LINK_IP", Group: "pair", Kind: "ipv4", Label: "Peer Link Address", PerNode: true},
+	{Key: "PEER_WG_PUBLIC_KEY", Group: "pair", Kind: "wgkey", Label: "Peer WireGuard Public Key", Help: "A public key: the line `pair.sh keys` prints on the peer.", PerNode: true},
+}
+
+var fieldByKey = func() map[string]Field {
+	m := map[string]Field{}
+	for _, f := range Fields {
+		m[f.Key] = f
+	}
+	return m
+}()
+
+// parseSite reads KEY=VALUE lines the way deploy/lib.sh read_site does:
+// comments, a trailing # comment, one pair of double quotes, unknown keys refused.
+func parseSite(data string) (map[string]string, error) {
+	out := map[string]string{}
+	sc := bufio.NewScanner(strings.NewReader(data))
+	for n := 1; sc.Scan(); n++ {
+		line := sc.Text()
+		k, v, ok := strings.Cut(line, "=")
+		k = strings.Join(strings.Fields(k), "")
+		if k == "" || strings.HasPrefix(k, "#") {
+			continue
+		}
+		if !ok {
+			v = ""
+		}
+		if i := strings.Index(v, "#"); i >= 0 {
+			v = v[:i]
+		}
+		v = strings.TrimSpace(v)
+		if len(v) >= 2 && v[0] == '"' && v[len(v)-1] == '"' {
+			v = v[1 : len(v)-1]
+		}
+		if _, known := fieldByKey[k]; !known {
+			return nil, fmt.Errorf("line %d: unknown setting %s", n, k)
+		}
+		out[k] = v
+	}
+	return out, nil
+}
+
+func (s *Server) readSite() (map[string]string, error) {
+	b, err := os.ReadFile(s.cfg.Site)
+	if err != nil {
+		return map[string]string{}, err
+	}
+	return parseSite(string(b))
+}
+
+var (
+	reIface = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
+	reWG    = regexp.MustCompile(`^[A-Za-z0-9+/]{43}=$`)
+	reName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$`)
+)
+
+func cidrOK(c string) bool { _, err := netip.ParsePrefix(c); return err == nil }
+func ipOK(c string) bool   { a, err := netip.ParseAddr(c); return err == nil && a.Is4() }
+
+// validateValue checks one value against its field.
+func validateValue(f Field, v string) error {
+	if v == "" {
+		return nil
+	}
+	if strings.ContainsAny(v, "\n\r\"#$`\\") {
+		return errors.New("must not contain a newline, quote, # or shell characters")
+	}
+	switch f.Kind {
+	case "ipv4":
+		if !ipOK(v) {
+			return errors.New("is not an IPv4 address")
+		}
+	case "ipv4list":
+		for _, x := range strings.Fields(v) {
+			if !ipOK(x) {
+				return fmt.Errorf("%q is not an IPv4 address", x)
+			}
+		}
+	case "cidrlist":
+		for _, x := range strings.Fields(v) {
+			if !cidrOK(x) {
+				return fmt.Errorf("%q is not a CIDR", x)
+			}
+		}
+	case "iface":
+		if !reIface.MatchString(v) {
+			return errors.New("is not an interface name")
+		}
+	case "int":
+		var n int
+		if _, err := fmt.Sscanf(v, "%d", &n); err != nil || fmt.Sprint(n) != v || n < 0 || n > 65535 {
+			return errors.New("is not a number")
+		}
+		if f.Key == "TRANSIT_PREFIX" && n > 32 {
+			return errors.New("must be 0 to 32")
+		}
+	case "enum":
+		for _, e := range f.Enum {
+			if v == e {
+				return nil
+			}
+		}
+		return fmt.Errorf("must be one of %s", strings.Join(f.Enum, ", "))
+	case "wgkey":
+		if !reWG.MatchString(v) {
+			return errors.New("is not a WireGuard public key (44 characters of base64)")
+		}
+	case "plmn":
+		re := map[string]string{"MCC": `^[0-9]{3}$`, "MNC": `^[0-9]{2,3}$`}[f.Key]
+		if !regexp.MustCompile(re).MatchString(v) {
+			return errors.New("has the wrong number of digits")
+		}
+	case "text":
+		if f.Key == "OSPF_AREA" {
+			if !ipOK(v) {
+				return errors.New("is not an area in dotted form (0.0.0.0)")
+			}
+		} else if !reName.MatchString(v) {
+			return errors.New("is not a host name")
+		}
+	}
+	return nil
+}
+
+// validateSite checks a whole site model.
+func validateSite(vals map[string]string) []string {
+	var errs []string
+	for _, f := range Fields {
+		v := vals[f.Key]
+		if f.Required && v == "" {
+			errs = append(errs, f.Key+" is required")
+			continue
+		}
+		if err := validateValue(f, v); err != nil {
+			errs = append(errs, f.Key+" "+err.Error())
+		}
+	}
+	if vals["EPDG_IP"] != "" && vals["EPDG_IP"] == vals["AAA_IP"] {
+		errs = append(errs, "EPDG_IP and AAA_IP must be two addresses")
+	}
+	if vals["NODE_ID"] != "" {
+		for _, k := range []string{"MGMT_IP", "TRANSIT_IP", "NODE_LOOPBACK", "LINK_IP", "UPSTREAM_RID", "PEER_NODE_NAME", "PEER_MGMT_IP", "PEER_TRANSIT_IP", "PEER_LOOPBACK", "PEER_LINK_IP"} {
+			if vals[k] == "" {
+				errs = append(errs, k+" is required on a pair node (NODE_ID is set)")
+			}
+		}
+		if vals["LINK_IP"] != "" && vals["LINK_IP"] == vals["PEER_LINK_IP"] {
+			errs = append(errs, "LINK_IP and PEER_LINK_IP must differ")
+		}
+	}
+	return errs
+}
+
+func sha(b []byte) string { h := sha256.Sum256(b); return hex.EncodeToString(h[:]) }
+
+func (s *Server) baseFile() string    { return filepath.Join(s.cfg.State, "site.env.base") }
+func (s *Server) appliedFile() string { return filepath.Join(s.cfg.State, "site.env.applied") }
+
+func redact(vals map[string]string) map[string]string {
+	out := map[string]string{}
+	for k, v := range vals {
+		if fieldByKey[k].Secret && v != "" {
+			v = "********"
+		}
+		out[k] = v
+	}
+	return out
+}
+
+// handEdits lists the keys whose value in the site file differs from the
+// last version this API wrote (the base): somebody edited them by hand.
+func (s *Server) handEdits(cur map[string]string) []string {
+	b, err := os.ReadFile(s.baseFile())
+	if err != nil {
+		return nil
+	}
+	base, err := parseSite(string(b))
+	if err != nil {
+		return nil
+	}
+	var out []string
+	for _, f := range Fields {
+		if base[f.Key] != cur[f.Key] {
+			out = append(out, f.Key)
+		}
+	}
+	return out
+}
+
+func (s *Server) renderedConflicts() []string {
+	var out []string
+	for _, root := range []string{s.cfg.Prefix, "/etc/epdg", "/etc/default", "/etc/systemd/system", "/etc/sysctl.d", "/etc/frr", "/etc/systemd/network"} {
+		_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+			if err != nil {
+				return nil
+			}
+			if d.IsDir() && strings.Contains(p, "/.base") {
+				return filepath.SkipDir
+			}
+			if !d.IsDir() && strings.HasSuffix(p, ".new") {
+				out = append(out, p)
+			}
+			return nil
+		})
+	}
+	sort.Strings(out)
+	return out
+}
+
+func (s *Server) getSettings(w http.ResponseWriter, r *http.Request, _ *Owner) {
+	raw, err := os.ReadFile(s.cfg.Site)
+	if err != nil {
+		s.problem(w, 404, "settings.none", "no site file "+s.cfg.Site+": the kit is not installed on this node")
+		return
+	}
+	cur, err := parseSite(string(raw))
+	if err != nil {
+		s.problem(w, 422, "settings.parse", err.Error())
+		return
+	}
+	s.netMu.Lock()
+	pend := s.pend
+	s.netMu.Unlock()
+	s.json(w, 200, map[string]any{
+		"fields": Fields, "values": redact(cur), "hash": sha(raw), "hand_edited": s.handEdits(cur),
+		"validation": validateSite(cur), "pending_confirm": pend.view(s.cfg.Now()), "kept_new_files": s.renderedConflicts(),
+		"applied_differs": s.appliedHash() != sha(raw),
+	})
+}
+
+func (s *Server) appliedHash() string {
+	b, err := os.ReadFile(s.appliedFile())
+	if err != nil {
+		return ""
+	}
+	return sha(b)
+}
+
+type putSettingsIn struct {
+	Values map[string]string `json:"values"`
+	// Hash is the hash GET /settings returned: the write is refused when the file changed since.
+	Hash string `json:"hash"`
+	// AcceptHandEdits lets the write change a key somebody edited by hand.
+	AcceptHandEdits bool `json:"accept_hand_edits"`
+}
+
+func (s *Server) putSettings(w http.ResponseWriter, r *http.Request, _ *Owner) {
+	var in putSettingsIn
+	if !s.decode(w, r, &in) {
+		return
+	}
+	var resp map[string]any
+	var status int
+	var code, detail string
+	_ = s.jobs.RunSync(func() error {
+		resp, status, code, detail = s.writeSettings(in)
+		return nil
+	})
+	if status != 200 {
+		s.problem(w, status, code, detail)
+		return
+	}
+	s.audit.Write(AuditEntry{Action: "settings.write", Result: "ok", Remote: clientIP(r), Detail: map[string]any{"keys": resp["changed"]}})
+	s.json(w, 200, resp)
+}
+
+func (s *Server) writeSettings(in putSettingsIn) (map[string]any, int, string, string) {
+	raw, err := os.ReadFile(s.cfg.Site)
+	if err != nil {
+		return nil, 404, "settings.none", "no site file " + s.cfg.Site
+	}
+	if in.Hash != "" && in.Hash != sha(raw) {
+		return nil, 409, "settings.changed", "the site file changed since you read it: read it again"
+	}
+	cur, err := parseSite(string(raw))
+	if err != nil {
+		return nil, 422, "settings.parse", err.Error()
+	}
+	next := map[string]string{}
+	for k, v := range cur {
+		next[k] = v
+	}
+	changed := []string{}
+	for k, v := range in.Values {
+		f, ok := fieldByKey[k]
+		if !ok {
+			return nil, 422, "settings.key", "unknown setting " + k
+		}
+		if f.Secret && v == "********" {
+			continue
+		}
+		v = strings.TrimSpace(v)
+		if err := validateValue(f, v); err != nil {
+			return nil, 422, "settings.invalid", k + " " + err.Error()
+		}
+		if next[k] != v {
+			next[k] = v
+			changed = append(changed, k)
+		}
+	}
+	sort.Strings(changed)
+	if errs := validateSite(next); len(errs) > 0 {
+		return nil, 422, "settings.invalid", strings.Join(errs, "; ")
+	}
+	// the hand-edit rule: a key somebody edited by hand since the last write is never changed silently
+	if !in.AcceptHandEdits {
+		hand := map[string]bool{}
+		for _, k := range s.handEdits(cur) {
+			hand[k] = true
+		}
+		var clash []string
+		for _, k := range changed {
+			if hand[k] {
+				clash = append(clash, k)
+			}
+		}
+		if len(clash) > 0 {
+			return nil, 409, "settings.hand_edited", "edited by hand since the last write, so not changed: " + strings.Join(clash, ", ") + " (send accept_hand_edits to take your value)"
+		}
+	}
+	if len(changed) == 0 {
+		return map[string]any{"changed": changed, "hash": sha(raw)}, 200, "", ""
+	}
+	out := renderSite(string(raw), next, changed)
+	if err := writeFile(s.cfg.Site, []byte(out), 0o644); err != nil {
+		return nil, 500, "internal", err.Error()
+	}
+	if _, err := os.Stat(s.baseFile()); err != nil {
+		_ = writeFile(s.baseFile(), raw, 0o600) // the first write: the file as it was is the base of the hand edits
+	}
+	// from here the API's version is the base, except for keys still edited by hand
+	base := out
+	_ = writeFile(s.baseFile(), []byte(base), 0o600)
+	return map[string]any{"changed": changed, "hash": sha([]byte(out)), "network": s.touchesNetwork(changed)}, 200, "", ""
+}
+
+func (s *Server) touchesNetwork(keys []string) bool {
+	for _, k := range keys {
+		if fieldByKey[k].Network {
+			return true
+		}
+	}
+	return false
+}
+
+// renderSite changes the given keys in place (comments and order stay) and appends keys the file lacks.
+func renderSite(raw string, vals map[string]string, keys []string) string {
+	want := map[string]bool{}
+	for _, k := range keys {
+		want[k] = true
+	}
+	lines := strings.Split(strings.TrimRight(raw, "\n"), "\n")
+	done := map[string]bool{}
+	for i, line := range lines {
+		k, _, ok := strings.Cut(line, "=")
+		k = strings.TrimSpace(k)
+		if !ok || strings.HasPrefix(k, "#") || !want[k] {
+			continue
+		}
+		if vals[k] == "" {
+			lines[i] = "# " + k + "=" // unset: the key stays visible as a comment
+		} else {
+			lines[i] = k + "=" + quoteIfNeeded(vals[k])
+		}
+		done[k] = true
+	}
+	for _, k := range keys {
+		if !done[k] && vals[k] != "" {
+			lines = append(lines, k+"="+quoteIfNeeded(vals[k]))
+		}
+	}
+	return strings.Join(lines, "\n") + "\n"
+}
+
+func quoteIfNeeded(v string) string {
+	if strings.ContainsAny(v, " \t") {
+		return `"` + v + `"`
+	}
+	return v
+}
+
+// ---- apply: the kit's own install.sh, network.sh and pair.sh render, as a job
+
+type applyIn struct {
+	DryRun bool `json:"dry_run"`
+	// ConfirmNetwork (default true) arms the 120 s confirm when network keys changed.
+	ConfirmNetwork *bool `json:"confirm_network"`
+}
+
+func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, _ *Owner) {
+	var in applyIn
+	if r.ContentLength != 0 && !s.decode(w, r, &in) {
+		return
+	}
+	raw, err := os.ReadFile(s.cfg.Site)
+	if err != nil {
+		s.problem(w, 404, "settings.none", "no site file "+s.cfg.Site)
+		return
+	}
+	cur, err := parseSite(string(raw))
+	if err != nil {
+		s.problem(w, 422, "settings.parse", err.Error())
+		return
+	}
+	if errs := validateSite(cur); len(errs) > 0 {
+		s.problem(w, 422, "settings.invalid", strings.Join(errs, "; "))
+		return
+	}
+	appliedRaw, _ := os.ReadFile(s.appliedFile())
+	applied, _ := parseSite(string(appliedRaw))
+	netChanged := len(appliedRaw) == 0
+	for _, f := range Fields {
+		if f.Network && applied[f.Key] != cur[f.Key] {
+			netChanged = true
+		}
+	}
+	confirm := in.ConfirmNetwork == nil || *in.ConfirmNetwork
+	ha := cur["NODE_ID"] != ""
+	title := "Apply the site settings"
+	if in.DryRun {
+		title = "Show what applying the site settings would change"
+	}
+	j, err := s.jobs.Submit("settings.apply", title, func(ctx context.Context, jc *JobCtx) error {
+		return s.doApply(ctx, jc, raw, appliedRaw, ha, netChanged, in.DryRun, confirm)
+	})
+	if err != nil {
+		s.problem(w, 429, "busy", err.Error())
+		return
+	}
+	s.audit.Write(AuditEntry{Action: "settings.apply", Target: j.ID, Result: "queued", Remote: clientIP(r), Detail: map[string]any{"dry_run": in.DryRun, "network_changed": netChanged}})
+	s.json(w, 202, map[string]any{"job_id": j.ID, "network_changed": netChanged, "confirm_armed": netChanged && confirm && !in.DryRun})
+}
+
+func (s *Server) kitCmd(script string, ha bool, extra ...string) Cmd {
+	args := []string{"--site", s.cfg.Site}
+	if ha {
+		args = append(args, "--ha")
+	}
+	args = append(args, extra...)
+	return Cmd{Name: s.cfg.deploy(script), Args: args, Managed: true}
+}
+
+func (s *Server) step(ctx context.Context, jc *JobCtx, title string, c Cmd) error {
+	jc.Logf("== %s", title)
+	c.Out = jc
+	r, err := s.run.Run(ctx, c)
+	if err != nil {
+		return fmt.Errorf("%s failed (exit %d): %s", title, r.ExitCode, tail(r.Output, 6))
+	}
+	return nil
+}
+
+func (s *Server) doApply(ctx context.Context, jc *JobCtx, siteRaw, prevApplied []byte, ha, netChanged, dry, confirm bool) error {
+	var dryArg []string
+	if dry {
+		dryArg = []string{"--dry-run"}
+	}
+	armed := false
+	if netChanged && !dry && confirm {
+		s.armPending(prevApplied, ha)
+		armed = true
+	}
+	if netChanged || dry {
+		if err := s.step(ctx, jc, "network.sh: the host network", s.kitCmd("network.sh", ha, dryArg...)); err != nil {
+			return err
+		}
+	}
+	if err := s.step(ctx, jc, "install.sh: the stack", s.kitCmd("install.sh", ha, dryArg...)); err != nil {
+		return err
+	}
+	if ha {
+		if err := s.step(ctx, jc, "pair.sh render: ha0 and the controller's files", s.kitCmd("pair.sh", false, append(dryArg, "render")...)); err != nil {
+			return err
+		}
+	}
+	if !dry {
+		_ = writeFile(s.appliedFile(), siteRaw, 0o600)
+		// the files the kit kept because somebody edited them by hand
+		jc.SetResult("kept_new_files", s.renderedConflicts())
+		jc.SetResult("confirm_armed", armed)
+		if armed {
+			jc.Logf("The network changed: confirm within %s (POST /api/v1/settings/confirm) or the previous settings come back.", s.cfg.ConfirmWindow)
+		}
+	}
+	return nil
+}
+
+// ---- the network confirm / auto-revert
+
+type pendingNet struct {
+	Deadline time.Time `json:"deadline"`
+	Prev     string    `json:"prev"` // the previously applied site file ("" when there was none)
+	HA       bool      `json:"ha"`
+	timer    *time.Timer
+}
+
+func (p *pendingNet) view(now time.Time) any {
+	if p == nil {
+		return nil
+	}
+	return map[string]any{"deadline": p.Deadline, "seconds_left": int(p.Deadline.Sub(now).Seconds())}
+}
+
+func (s *Server) pendingFile() string { return filepath.Join(s.cfg.State, "pending-network.json") }
+
+var armMu sync.Mutex
+
+func (s *Server) armPending(prev []byte, ha bool) {
+	armMu.Lock()
+	defer armMu.Unlock()
+	s.netMu.Lock()
+	defer s.netMu.Unlock()
+	if s.pend != nil && s.pend.timer != nil {
+		s.pend.timer.Stop()
+	}
+	p := &pendingNet{Deadline: s.cfg.Now().Add(s.cfg.ConfirmWindow), Prev: string(prev), HA: ha}
+	b, _ := json.Marshal(p)
+	_ = writeFile(s.pendingFile(), b, 0o600)
+	p.timer = time.AfterFunc(s.cfg.ConfirmWindow, func() { s.revert("the confirm window ended") })
+	s.pend = p
+}
+
+// resumePending re-arms (or applies) a revert the daemon was restarted during.
+func (s *Server) resumePending() {
+	b, err := os.ReadFile(s.pendingFile())
+	if err != nil {
+		return
+	}
+	var p pendingNet
+	if json.Unmarshal(b, &p) != nil {
+		return
+	}
+	wait := p.Deadline.Sub(s.cfg.Now())
+	if wait < 0 {
+		wait = 0
+	}
+	s.netMu.Lock()
+	s.pend = &p
+	p.timer = time.AfterFunc(wait, func() { s.revert("the confirm window ended while the API was down") })
+	s.netMu.Unlock()
+}
+
+func (s *Server) confirmNetwork(w http.ResponseWriter, r *http.Request, _ *Owner) {
+	s.netMu.Lock()
+	p := s.pend
+	if p != nil && p.timer != nil {
+		p.timer.Stop()
+	}
+	s.pend = nil
+	s.netMu.Unlock()
+	if p == nil {
+		s.problem(w, 404, "settings.nothing_pending", "no network change waits for a confirm")
+		return
+	}
+	_ = os.Remove(s.pendingFile())
+	s.audit.Write(AuditEntry{Action: "settings.confirm", Result: "ok", Remote: clientIP(r)})
+	s.json(w, 200, map[string]any{"confirmed": true})
+}
+
+func (s *Server) revertNetwork(w http.ResponseWriter, r *http.Request, _ *Owner) {
+	if !s.revert("reverted by the owner") {
+		s.problem(w, 404, "settings.nothing_pending", "no network change waits for a confirm")
+		return
+	}
+	s.json(w, 202, map[string]any{"reverting": true})
+}
+
+// revert puts the previously applied site file back and applies it, as a job.
+func (s *Server) revert(why string) bool {
+	s.netMu.Lock()
+	p := s.pend
+	s.pend = nil
+	s.netMu.Unlock()
+	if p == nil {
+		return false
+	}
+	_ = os.Remove(s.pendingFile())
+	s.audit.Write(AuditEntry{Action: "settings.revert", Result: "started", Detail: map[string]any{"why": why}})
+	if p.Prev == "" {
+		return true // nothing was applied before: nothing to go back to
+	}
+	_, _ = s.jobs.Submit("settings.revert", "Put the previous network settings back ("+why+")", func(ctx context.Context, jc *JobCtx) error {
+		if err := writeFile(s.cfg.Site, []byte(p.Prev), 0o644); err != nil {
+			return err
+		}
+		_ = writeFile(s.baseFile(), []byte(p.Prev), 0o600)
+		if err := s.step(ctx, jc, "network.sh", s.kitCmd("network.sh", p.HA)); err != nil {
+			return err
+		}
+		return s.step(ctx, jc, "install.sh", s.kitCmd("install.sh", p.HA))
+	})
+	return true
+}
