@@ -46,8 +46,10 @@ BIN=/usr/local/bin/easycore-epdg-api
 ETC=/etc/easycore-epdg
 STATE=/var/lib/easycore-epdg-kit
 UNIT=easycore-epdg-api.service
+GUARD=easycore-epdg-hostjob-guard.service
 
 cmd_status() {
+	printf '  %-28s %s\n' "$GUARD" "$(systemctl is-enabled "$GUARD" 2>/dev/null || true)"
 	printf '  %-28s %s/%s\n' "$UNIT" "$(systemctl is-enabled "$UNIT" 2>/dev/null || true)" "$(systemctl is-active "$UNIT" 2>/dev/null || true)"
 	if [ -x "$BIN" ]; then
 		echo "  binary: $BIN ($("$BIN" version))"
@@ -80,6 +82,8 @@ cmd_install() {
 		return 0
 	fi
 	apt_need openssl:openssl
+	# the OS settings the API offers: nftables (firewall), chrony (time), rsyslog (log shipping), growpart (disk growth)
+	apt_need nft:nftables chronyd:chrony rsyslogd:rsyslog growpart:cloud-guest-utils
 	[ -n "$BINARY" ] || apt_need docker:docker.io
 	install -d -m 0755 "$STATE"
 	local out=$STATE/api-$rev
@@ -128,10 +132,11 @@ cmd_install() {
 	trap 'rm -rf -- "$ST"' EXIT
 	printf '# Written by deploy/api.sh. EPDG_KIT is the checkout whose deploy/*.sh the API runs.\nEPDG_API_LISTEN=%s\nEPDG_KIT=%s\n' "$LISTEN" "$ROOT" >"$ST/api.env"
 	sed -e "s|@PREFIX@|$PREFIX|g" "$D/easycore-epdg-api.service.in" >"$ST/$UNIT"
-	FILES=("$ETC/api.env|api.env|0600" "/etc/systemd/system/$UNIT|$UNIT|0644")
+	sed -e "s|@BIN@|$BIN|g" "$D/easycore-epdg-hostjob-guard.service.in" >"$ST/$GUARD"
+	FILES=("$ETC/api.env|api.env|0600" "/etc/systemd/system/$UNIT|$UNIT|0644" "/etc/systemd/system/$GUARD|$GUARD|0644")
 	put_all
 	systemctl daemon-reload
-	systemctl enable -q "$UNIT"
+	systemctl enable -q "$UNIT" "$GUARD"
 	if [ "${NEWBIN:-0}" = 1 ] || [ "$CHANGED" -gt 0 ] || ! systemctl is-active -q "$UNIT"; then
 		systemctl restart "$UNIT"
 	fi

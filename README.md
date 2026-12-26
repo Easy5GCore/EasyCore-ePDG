@@ -56,7 +56,8 @@ A single ePDG works as well; the stack's guides cover both.
 
 EasyManager owns each ePDG node through the kit's management API, `easycore-epdg-api`
 ([Management API](deploy/README.md#management-api)): settings, services, logs, backups, certificates, upgrades and
-switchover, with EasyManager's ePDG pages as the console. Without EasyManager the node is run with the kit's scripts,
+switchover and the node's operating system (host name, time, the management NIC with a 120 s confirm, firewall, SSH access,
+updates, reboot and shutdown: [OS settings](deploy/README.md#os-settings)), with EasyManager's ePDG pages as the console. Without EasyManager the node is run with the kit's scripts,
 and the packet core switches the pair with the ePDG's switchover key. Where the ePDG fits in a deployment:
 EasyManager's [deployment workflows](https://github.com/Easy5GCore/EasyManager/blob/main/docs/guides/deployment-workflows.md).
 

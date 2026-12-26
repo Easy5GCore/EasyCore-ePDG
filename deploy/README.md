@@ -33,7 +33,8 @@ Phone ── SWu (IKEv2, EAP-AKA, IPsec) ──▶ epdg ── S2b (GTPv2-C, GTP
 | `pair.sh` | The HA pair: the keys, the controller (EasyCore-HA, pinned in `pair.pin`), the pair link `ha0` and the controller's configuration. |
 | `backup.sh`, `restore.sh` | An age-encrypted backup of the host, and what `install.sh --restore` does with it. |
 | `api.sh` | Builds and installs the management API (`easycore-epdg-api`, source in `mgmt/`): see "Management API". |
-| `tests/guard.sh` | Tests the owner guard (no root needed). |
+| `easycore-epdg-hostjob-guard.service.in` | The boot guard (`api.sh` installs it): reverts a management NIC, firewall or SSH access change that was never confirmed, before the network starts. |
+| `tests/guard.sh`, `tests/ospf_auth.sh` | Test the owner guard and the OSPF authentication and timers rendering (no root needed). |
 | `lib.sh`, `agerun.sh` | Shared helpers (site file, the hand-edit rule, age with a passphrase file). Sourced, never run. |
 | `compose.yml.in` | The compose file (`/opt/epdg/compose.yml`). |
 | `epdg.yaml.in` | The ePDG's configuration (`/opt/epdg/epdg/epdg.yaml`). |
@@ -381,7 +382,8 @@ and syslog, runs one at a time as a job, and `GET /api/v1/jobs/{id}` has its log
 | `POST /api/v1/settings/apply`, `/confirm`, `/revert` | Runs `network.sh`, `install.sh` and `pair.sh render` in the managed mode, as a job (`dry_run` shows the diff). A network change arms a 120 s confirm: without `confirm`, the previous settings come back. Files the kit kept (`<file>.new`) are reported |
 | `GET`, `PUT /api/v1/settings/epdg` and `/settings/aaa` | Every key of the ePDG's own configuration (`epdg.yaml`) and of the AAA's (`aaa.config`) as a typed model: the effective value, the kit's default, an overridden flag, help, ranges. `PUT` validates (the ePDG's own rules) and writes only the changes, as overrides in `/etc/epdg/epdg.overrides.yaml` and `/etc/epdg/aaa.overrides.config`. `install.sh` merges them into the rendered files on every render (`easycore-epdg-api merge-overrides`), so an upgrade or a re-render never loses a setting; `backup.sh` saves them. Apply with `POST /settings/apply` and `"restart": ["epdg","aaa"]`: on a pair the active node's unit restarts, the standby only gets the files. Applying restarts the ePDG: connected Wi-Fi Calling phones reconnect |
 | `GET /api/v1/epdg/{health,status,clients,clients/IMSI,clients/IMSI/diag,sessions,sessions/IMSI,stats,stats/bpf,stats/gtpu,stats/ipsec,metrics}` | The ePDG's read-only admin API, forwarded (GET only, strict path allowlist, IMSI is 5 to 15 digits). 503 on the standby or when the stack is down |
-| `GET /api/v1/services`, `POST /services/{name}/restart`, `GET /logs` | The kit's systemd units and compose containers; restart only those; journald and container logs |
+| `GET /api/v1/system/...`, `/logs/...` | The operating system of the node, all under the owner token: see [OS settings](#os-settings) |
+| `GET /api/v1/services`, `GET /services/{name}`, `POST /services/{name}/restart`, `GET /logs`, `GET /logs/files/{build,audit}` | The kit's systemd units and compose containers; restart only those; journald and container logs |
 | `POST /api/v1/services/{name}/start`, `stop`, `enable`, `disable` | The kit's units only (job); `enable` and `disable` take `{"now": true}`; the API never stops or disables itself |
 | `POST /api/v1/backups/full` | Runs `backup.sh` with a passphrase from the request and streams the age file |
 | `POST /api/v1/restore` | Upload and passphrase, run as a job through `install.sh --restore` |
@@ -403,13 +405,76 @@ A standalone node (no `NODE_ID`: one ePDG, no pair, no failover, still L3 and ow
 it only while `NODE_ID` is empty and gives the port up within 10 s when the node gets a pair identity (`easycore-ha` then
 serves the role). Set the node's management address on the core with `PUT /ha/cluster/epdg` (one address).
 
-Jobs are kept on disk (`/var/lib/easycore-epdg-api/jobs`, 0600, the last 100): they survive a restart of the API. A job that
+Jobs are kept on disk (`/var/lib/easycore-epdg-api/jobs` for the kit's own jobs, `/var/lib/easycore-epdg-api/hostjobs` for the
+OS settings, 0600): they survive a restart of the API, and `GET /api/v1/jobs` and `/jobs/{id}` show both. A job that
 was running when the API stopped is shown `failed` with the reason, because nothing resumes it; check the node and run it
 again. `EPDG_IP` and `AAA_IP` are network settings: changing them arms the 120 s confirm like the transit keys, and a
 revert on a pair node renders `ha0` and the controller's files again.
 
 The API's own state: `/etc/easycore-epdg` (owner, certificate) and `/var/lib/easycore-epdg-api` (settings bases, jobs, the
 pending network revert). Documentation addresses only: `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`.
+
+## OS settings
+
+Everything on the node that EasyManager (or you, by API) may want to change is an endpoint of the management API, under
+`/api/v1` and the owner token; nothing has to be done in a shell. The shapes are the same on every Easy5GCore product
+(EasyCore-HA's `oscfg` renders and validates them). A write is a job that runs inside the API (it is root) through
+EasyCore-HA's `hostjob`: `200` with the result when it has finished, `202` when it waits for a confirm or runs on in its
+own systemd unit; follow it with `GET /api/v1/jobs/{id}`. A refused request is `422` (`os.invalid`), a busy lock class
+`409` (`os.busy`), a job that failed `500` (`os.failed`, the change was rolled back).
+
+| Endpoint | What | Confirm |
+| --- | --- | --- |
+| `GET`, `PUT /system/host` `{hostname, domain, timezone}` | Host name, domain (the FQDN in `/etc/hosts`), time zone. The lines of `/etc/hosts` the API does not own stay | none |
+| `GET`, `PUT /system/time`, `POST /system/time/set {time}`, `POST /system/time/sync` | Time sources (chrony), Ubuntu's pools on or off, `allow` networks, local stratum, zone; set the clock by hand (refused while synchronised); step to the sources now | none; chrony that does not start puts the old files back |
+| `GET /system/versions` | API, kit commit, EasyCore-HA pinned and installed, OS, kernel, docker, frr, chrony | |
+| `GET`, `PUT /system/network/management`, `POST .../confirm`, `POST .../revert` | The management NIC: `{interface or mac, addresses, gateway, gateway_on_link, mtu, dhcp, resolvers or dns/search}` | 120 s, on the new address |
+| `GET /system/os-updates`, `POST .../apply`, `POST .../restart`, `GET`, `PUT .../policy` | Upgradable and security packages, reboot required, services on outdated libraries; `apply` is `apt-get upgrade` non-interactive with `--force-confold`, and holds `docker-ce*`, `containerd.io` and `frr*`; `restart` restarts the listed services except the kit's own, docker, ssh, the API and systemd; `policy {security_auto}` is unattended-upgrades (never reboots) and needrestart (list only) | none |
+| `POST /system/reboot`, `POST /system/shutdown` `{switch_first, force}` | On a standalone or standby node: at once. On the active node of a pair: `switch_first` hands the role over, waits until the peer is active, then acts; without it the call is refused (`409 os.active`) unless `force`. Runs detached; a shutdown means only the hypervisor starts the node again | none |
+| `GET /system/storage`, `POST /system/storage/grow` | Disk use, block devices, the growth plan; `growpart` and `resize2fs` or `xfs_growfs` for the root file system (not on LVM) | none |
+| `GET`, `PUT /system/swap` `{enabled, size_mb, swappiness}` | The one swap file `/swapfile` and `/etc/fstab`; refused when it would leave under 512 MB free | none |
+| `GET`, `PUT /system/sysctl` `{values}` | The operator file `/etc/sysctl.d/99-easycore-operator.conf`; the kit's `90-easycore-epdg.conf` keys are refused, as are keys that run programs; the kernel's refusal restores the file | none |
+| `GET`, `PUT /system/access`, `POST .../confirm`, `POST .../revert` | The sshd drop-in (password login, root login, port), operator accounts, their sudo membership and `authorized_keys` (public keys only) | 120 s |
+| `GET`, `PUT /system/firewall`, `POST .../confirm`, `POST .../revert` | nftables, one table `easycore_fw`; `mode` off, appliance or scoped (`management_from`), extra `open` rules | 120 s |
+| `GET`, `PUT /logs/destinations` | Syslog forwarding (rsyslog, udp or tcp) | none |
+| `GET /logs/files/build`, `/logs/files/audit` | The image build log (`?tag=epdg` or `aaa`) and the API's audit log, last `lines` | |
+
+**Management NIC.** A fresh node is configured by cloud-init's `/etc/netplan/50-cloud-init.yaml`. The first `PUT` adopts it
+into systemd-networkd: the static settings are read from the netplan file (one ethernet NIC only; a file that configures
+anything else is refused), written as `/etc/systemd/network/10-easycore-mgmt.network`, the DNS servers as the resolved
+drop-in, and the netplan file is moved to `50-cloud-init.yaml.pre-easycore` (cloud-init is told not to write it again).
+The API listens on the old and the new address while the change waits (`IP_FREEBIND`, so the new address may not exist
+yet); **the confirm only counts when it arrives on the new address**, from the new path, and then the new address goes into
+`EPDG_API_LISTEN` in `api.env` and the old listener closes; a confirm on the old address is `409 management.wrong_address`.
+`MGMT_IP` in the site file follows when it named a removed address (apply the settings so the pair files follow). On a
+pair the change is per node. The API's certificate keeps its key (the pin), but its SAN lists the old address only: the
+owner pins the key, not the name.
+
+**Lock-out protections.**
+
+- A management, firewall or access change that is not confirmed in 120 s is undone. The revert is a transient systemd timer
+  (`easycore-epdg-revert-<id>`) that runs `easycore-epdg-api hostjob revert <id>`, so it fires even if the API died or was
+  restarted; the API's own sweep backs it up.
+- The timers do not survive a reboot: `easycore-epdg-hostjob-guard.service` runs first at boot, before the network, the
+  firewall and sshd, and reverts every change that was applied but never confirmed. It also settles the reboot and
+  shutdown jobs that ended with the host.
+- Management: DHCP cannot replace a static address (the confirm could not be tied to an address); the NIC cannot be
+  changed; the gateway must be on a connected subnet (or `gateway_on_link`); the new addresses cannot be a service,
+  transit or loopback address of the node; a second change while one waits is refused.
+- Firewall: `scoped` needs `management_from` and it must contain the address you call from; the rules are checked with
+  `nft -c` before they are loaded; the base rules keep management (8443, 22), the pair link `ha0`, WireGuard, the HA
+  ports (UDP 7843, TCP 7845-7847), IKE, ESP, GTP-C and GTP-U, Diameter, the admin API, OSPF and BFD open. Only the
+  management ports are limited to `management_from`. The rules are written with the ports of the time of the change: after
+  changing `WG_PORT` or the API port, `PUT` the firewall again.
+- Access: with password login off, at least one account must hold a key; `sshd -t` must pass before sshd is reloaded;
+  a new SSH port is refused while the firewall is on and has no rule for it; accounts are never deleted (a revert removes
+  keys and sudo membership, not the account).
+- Docker runs without iptables rules here, so the firewall is the only packet filter; it owns one nftables table and
+  touches nothing else.
+
+`install.sh` and `api.sh install` install `nftables`, `chrony`, `rsyslog` and `cloud-guest-utils` (`growpart`) when they
+are missing. The OSPF key and timers of the transit link are site keys (`OSPF_AUTH_KEY`, `OSPF_HELLO`, `OSPF_DEAD`,
+`OSPF_COST`) in `PUT /api/v1/settings`; the key is never shown (`********`).
 
 ## Notes
 
