@@ -140,6 +140,11 @@ ePDG: every script ends by printing the next step.
 
 In order. Node A first, then node B; "both" means the step runs on each node.
 
+These steps run on the nodes as root: the management API has no pairing call yet, so the first install and the
+pairing are the one part of an EasyCore deployment that still needs a shell on the host (see EasyManager's
+[deployment workflows](https://github.com/Easy5GCore/EasyManager/blob/main/docs/guides/deployment-workflows.md)). From
+then on, everything goes through the [Management API](#management-api).
+
 1. **Both: the site file.** Copy `site.env.example` to `/etc/epdg/site.env` and fill in the stack keys (identical on both
    nodes) and the per-node keys. For the other node's WireGuard public key (`PEER_WG_PUBLIC_KEY`) come back after step 4.
 2. **Both: the host network.** `sudo deploy/network.sh --ha`.
@@ -272,9 +277,17 @@ sudo deploy/api.sh status                  # note the certificate fingerprint (S
 sudo easycore-epdg-api owner-code          # the code, valid 1 hour, one use
 ```
 
-In EasyManager, Cluster, Adopt and Own, ePDG: give the node's URL (`https://192.0.2.101:8443`), confirm the fingerprint,
-paste the code. **Each node of a pair is claimed with its own code** (no owner record is copied between the nodes: a
-claim on one node never depends on the other being up). A pair is owned when both are; with one it is "Partly Owned".
+The code names the node's management address and its certificate fingerprint. In EasyManager, **Adopt and Own**, ePDG:
+**Take Ownership of Node A** (or B) and paste that node's code; compare the fingerprint EasyManager shows with the one
+`api.sh status` printed. By API: `POST /api/v1/cluster/own` on EasyManager with
+`{"product": "epdg", "node": "a", "code": "eepdg-owner1:..."}`. **Each node of a pair is claimed with its own code** (no
+owner record is copied between the nodes: a claim on one node never depends on the other being up). A pair is owned
+when both are; with one it is "Partly Owned". A single ePDG is claimed as node `a` (EasyManager reads it "Partly
+Owned" today, a known gap).
+
+The code is made on the node only, by design: as root (`easycore-epdg-api owner-code`) or with
+`POST /api/v1/owner/code` from the node itself (any other caller gets `403 owner.local`). Where the hypervisor's guest
+agent runs, its API can run the command without SSH.
 
 The owner record is `/etc/easycore-epdg/owner.json` (root, 0600): the manager's name and URL, its certificate
 fingerprint, its node list, and the SHA-256 of the owner token. The token is never stored on the node.

@@ -48,10 +48,17 @@ VectorCore ePDG
 ## EasyCore fork
 
 EasyCore deploys as one cluster, high availability first: the [EasyOpen5GS](https://github.com/Easy5GCore/EasyOpen5GS)
-packet core, [EasyIMS](https://github.com/Easy5GCore/EasyIMS) and this ePDG, each as an active/standby pair. The ePDG
-pair is run by `easycore-ha` from [EasyCore-HA](https://github.com/Easy5GCore/EasyCore-HA) (`packaging/epdg`): the
+packet core, [EasyIMS](https://github.com/Easy5GCore/EasyIMS), [EasyDNS](https://github.com/Easy5GCore/EasyDNS) and
+this ePDG, each as an active/standby pair, with [EasyManager](https://github.com/Easy5GCore/EasyManager) above them. The
+ePDG pair is run by `easycore-ha` from [EasyCore-HA](https://github.com/Easy5GCore/EasyCore-HA) (`packaging/epdg`): the
 ePDG and its AAA run only on the active node, on floating /32s announced into OSPF, and a failover moves them.
 A single ePDG works as well; the stack's guides cover both.
+
+EasyManager owns each ePDG node through the kit's management API, `easycore-epdg-api`
+([Management API](deploy/README.md#management-api)): settings, services, logs, backups, certificates, upgrades and
+switchover, with EasyManager's ePDG pages as the console. Without EasyManager the node is run with the kit's scripts,
+and the packet core switches the pair with the ePDG's switchover key. Where the ePDG fits in a deployment:
+EasyManager's [deployment workflows](https://github.com/Easy5GCore/EasyManager/blob/main/docs/guides/deployment-workflows.md).
 
 **Deploy it with [`deploy/`](deploy/README.md).** `deploy/install.sh` builds the ePDG from this repository and its
 3GPP AAA (vectorcore-aaa, vendored in `deploy/aaa`) as Docker images on the host, renders their configs from one
@@ -59,17 +66,17 @@ site file, and installs the stack for a single host or for a node of the HA pair
 
 ### Architecture
 
-The cluster is eight hosts on one routed network, with [EasyDNS](https://github.com/Easy5GCore/EasyDNS) as the fourth
-pair. Every EasyCore repository shows the same two HA diagrams.
+The cluster is four pairs on one routed network, with [EasyDNS](https://github.com/Easy5GCore/EasyDNS) as the fourth
+pair and EasyManager: nine hosts, ten with an EasyManager pair. Every EasyCore repository shows the same two HA diagrams.
 
 **HA, L3 logical.** Every service is a /32 on a dummy interface, announced over OSPF, and the /32s float on the active
-node of each pair. Phones reach the ePDG `10.0.52.30` from Wi-Fi, and the ePDG reaches the core over S2b, SWx and S6b.
+node of each pair. Phones reach the ePDG `10.10.52.30` from Wi-Fi, and the ePDG reaches the core over S2b, SWx and S6b.
 
 ![HA L3 logical: four active/standby pairs, OSPF for every service /32](docs/images/architecture/ha-l3-logical.png)
 
 **HA, L3 physical.** Every host has a management NIC and a transit NIC.
 
-![HA L3 physical: eight hosts, each with a management NIC and a transit NIC](docs/images/architecture/ha-l3-physical.png)
+![HA L3 physical: nine hosts, each with a management NIC and a transit NIC](docs/images/architecture/ha-l3-physical.png)
 
 **Standalone.** A single ePDG host. The rest of the stack is drawn as external boxes. The ePDG host network is always
 routed (L3): its /32s sit on a dummy interface and are announced over OSPF, so there is no L2 layout. Select an image
