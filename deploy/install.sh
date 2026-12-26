@@ -92,6 +92,10 @@ render() { # render <template> <out>
 render "$D/compose.yml.in" "$ST/compose.yml"
 render "$D/epdg.yaml.in" "$ST/epdg/epdg.yaml"
 render "$D/aaa.config.in" "$ST/aaa/aaa.config"
+# The owner's changes to the ePDG's and the AAA's own settings (EasyManager, ePDG, Configuration) are kept apart from
+# the templates, in these two files, and merged into the rendered ones on every render.
+merge_overrides epdg "$ST/epdg/epdg.yaml" "$(dirname "$SITE")/epdg.overrides.yaml"
+merge_overrides aaa "$ST/aaa/aaa.config" "$(dirname "$SITE")/aaa.overrides.config"
 render "$D/easycore-epdg.service.in" "$ST/easycore-epdg.service"
 cp "$D/epdg-cleanup.sh" "$ST/epdg-cleanup.sh"
 cat >"$ST/sysctl.conf" <<EOF

@@ -182,3 +182,10 @@ EPDG_COMPOSE=$PREFIX/compose.yml
 EPDG_COMPOSE_HA=$PREFIX/compose.ha.yml
 EOF
 }
+
+merge_overrides() { # merge_overrides epdg|aaa <rendered file> <overrides file>: the owner's stack settings, over the template
+	[ -s "$3" ] || return 0
+	local bin=/usr/local/bin/easycore-epdg-api
+	[ -x "$bin" ] || die "$3 exists but $bin does not: run deploy/api.sh install first (the management API merges the overrides)"
+	"$bin" merge-overrides "$1" "$2" "$3" || die "merging $3 into the rendered file failed (see above)"
+}

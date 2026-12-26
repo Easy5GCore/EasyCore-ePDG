@@ -27,7 +27,9 @@ type Config struct {
 	AuditLog string // /var/log/easycore-epdg/api-audit.jsonl
 	// ConfirmWindow is how long a network change waits for a confirm.
 	ConfirmWindow time.Duration
-	Now           func() time.Time
+	// AdminBase is the ePDG admin API's base URL (tests set it); empty: http://EPDG_IP:<api.listen_port>.
+	AdminBase string
+	Now       func() time.Time
 }
 
 // Defaults fills what is empty.

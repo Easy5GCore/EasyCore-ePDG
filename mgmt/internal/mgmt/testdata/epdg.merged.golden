@@ -1,0 +1,85 @@
+# The EasyCore ePDG. Written by deploy/install.sh from deploy/epdg.yaml.in and the site file; re-run install.sh
+# to change it (a hand edit is kept, and the new version goes next to it as epdg.yaml.new).
+# Settings that matter to the IMS:
+#   apn.default ims                      the APN when the UE names none in IDr (the UE normally sends "ims")
+#   pco.include_apco, request_pcscf_v4   the P-CSCF comes from the PGW's APCO
+#   gtp.pgw_gtpc, pgw_discovery          a static PGW-C: the core's SMF
+#   swm.*                                SWm to the AAA, which does SWx to the HSS and takes S6b from the PGW
+epdg:
+  name: epdg.epc.mnc001.mcc001.pub.3gppnetwork.org
+  realm: epc.mnc001.mcc001.3gppnetwork.org
+  mcc: "001"
+  mnc: "01"
+  mnc_length: 2
+
+logging:
+  level: debug
+  file: /var/log/vectorcore/epdg/epdg.log
+
+api:
+  enabled: true
+  listen_address: 203.0.113.10
+  listen_port: 8080
+  metrics_imsi_label: false
+
+ikev2:
+  listen_addr: 203.0.113.10
+  cert_file: /etc/vectorcore/epdg/certs/epdg.crt
+  key_file:  /etc/vectorcore/epdg/certs/epdg.key
+  ca_file:   /etc/vectorcore/epdg/certs/ca.crt
+  dpd_enabled: true
+  dpd_delay: 20
+  dpd_timeout: 120
+  max_half_open_sas: 8192
+
+swm:
+  local_addr: 203.0.113.10
+  peer_addr: 203.0.113.11
+  peer_port: 3868
+  proto: tcp
+  origin_host: epdg.epc.mnc001.mcc001.3gppnetwork.org
+  origin_realm: epc.mnc001.mcc001.3gppnetwork.org
+  # destination_host is deliberately unset: vectorcore-aaa (deploy/aaa) answers an SWm STR that carries
+  # Destination-Host with 5001 (AVP unsupported) and its handler crashes, so the ePDG waits 3 s for
+  # an STA that never comes. With a direct AAA peer, realm routing is enough.
+  destination_realm: epc.mnc001.mcc001.3gppnetwork.org
+  watchdog_interval_seconds: 30
+  watchdog_timeout_seconds: 10
+  destination_host: aaa.example
+
+gtp:
+  restart_counter_file: /var/lib/epdg/state/restart-counter
+  local_gtpc: 203.0.113.10
+  local_gtpu: 203.0.113.10
+  local_port: 2152
+  pgw_gtpc: 198.51.100.37
+  mtu: 1300
+  validate_outer_peer: true
+  strict_peer_check: true
+  echo_interval_seconds: 60
+  max_sequence: 8388607
+
+pgw_discovery:
+  dns_enabled: false
+  allow_s5s8_fallback: false
+
+bpf:
+  xdp_attach_mode: native
+  xdp_interface: ens19
+  map_max_entries: 1024
+
+apn:
+  default: ims
+
+pco:
+  enabled: true
+  request_dns_v4: false
+  request_dns_v6: false
+  request_pcscf_v4: true
+  request_pcscf_v6: false
+  include_apco: true
+  strict_decode: false
+
+shutdown:
+  timeout_seconds: 5
+  release_sessions: true

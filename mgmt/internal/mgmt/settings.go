@@ -452,6 +452,9 @@ type applyIn struct {
 	DryRun bool `json:"dry_run"`
 	// ConfirmNetwork (default true) arms the 120 s confirm when network keys changed.
 	ConfirmNetwork *bool `json:"confirm_network"`
+	// Restart lists what a stack-settings change restarts on the active node of a pair ("epdg", "aaa"). On a
+	// standalone host install.sh restarts the stack itself when a rendered file changed.
+	Restart []string `json:"restart"`
 }
 
 func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, _ *Owner) {
@@ -488,7 +491,7 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, _ *Owner)
 		title = "Show what applying the site settings would change"
 	}
 	j, err := s.jobs.Submit("settings.apply", title, func(ctx context.Context, jc *JobCtx) error {
-		return s.doApply(ctx, jc, raw, appliedRaw, ha, netChanged, in.DryRun, confirm)
+		return s.doApply(ctx, jc, raw, appliedRaw, ha, netChanged, in.DryRun, confirm, in.Restart)
 	})
 	if err != nil {
 		s.problem(w, 429, "busy", err.Error())
@@ -517,7 +520,7 @@ func (s *Server) step(ctx context.Context, jc *JobCtx, title string, c Cmd) erro
 	return nil
 }
 
-func (s *Server) doApply(ctx context.Context, jc *JobCtx, siteRaw, prevApplied []byte, ha, netChanged, dry, confirm bool) error {
+func (s *Server) doApply(ctx context.Context, jc *JobCtx, siteRaw, prevApplied []byte, ha, netChanged, dry, confirm bool, restart []string) error {
 	var dryArg []string
 	if dry {
 		dryArg = []string{"--dry-run"}
@@ -541,12 +544,37 @@ func (s *Server) doApply(ctx context.Context, jc *JobCtx, siteRaw, prevApplied [
 		}
 	}
 	if !dry {
+		if err := s.restartActive(ctx, jc, ha, restart); err != nil {
+			return err
+		}
+		s.markApplied()
 		_ = writeFile(s.appliedFile(), siteRaw, 0o600)
 		// the files the kit kept because somebody edited them by hand
 		jc.SetResult("kept_new_files", s.renderedConflicts())
 		jc.SetResult("confirm_armed", armed)
 		if armed {
 			jc.Logf("The network changed: confirm within %s (POST /api/v1/settings/confirm) or the previous settings come back.", s.cfg.ConfirmWindow)
+		}
+	}
+	return nil
+}
+
+// restartActive restarts the AAA and/or the ePDG on the active node of a pair (the standby runs nothing: it only
+// holds the new files for a switchover).
+func (s *Server) restartActive(ctx context.Context, jc *JobCtx, ha bool, what []string) error {
+	if len(what) == 0 || !ha {
+		return nil
+	}
+	st, ok := s.haStatus(ctx)
+	if !ok || st["role"] != "active" {
+		jc.Logf("This node is not the active one: the new files wait for a switchover.")
+		return nil
+	}
+	for _, w := range []struct{ name, unit string }{{"aaa", "epdg-aaa.service"}, {"epdg", "epdg-main.service"}} {
+		if contains(what, w.name) {
+			if err := s.step(ctx, jc, "restart "+w.unit, Cmd{Name: "systemctl", Args: []string{"restart", w.unit}}); err != nil {
+				return err
+			}
 		}
 	}
 	return nil

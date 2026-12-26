@@ -1,0 +1,30 @@
+%% vectorcore-aaa, the ePDG's 3GPP AAA. Written by deploy/install.sh from deploy/aaa.config.in and the site file.
+%% A passive Diameter node on 203.0.113.11:3868/TCP (host networking). The peers connect to it:
+%%   the ePDG (SWm), the core's HSS (SWx) and the core's SMF/PGW-C (S6b).
+[{vectorcore_aaa,
+  [{diameter,
+    [{origin_host, "aaa.epc.mnc001.mcc001.3gppnetwork.org"},
+     {origin_realm, "epc.mnc001.mcc001.3gppnetwork.org"},
+     {vendor_id, 0},
+     {listen_ip, "203.0.113.11"},
+     {listen_port, 3869},
+     {proto, tcp},
+     {connect_timer, 30000},
+     {watchdog_timer, 30000},
+     {watchdog_config, [{okay, 3}, {suspect, 2}]},
+     {apps, [swm, swx]},
+     {peers, [{peer1, tcp}]}
+    ]},
+   {eap_aka_prime_network_name, "wlan.example"}
+  ]},
+ {lager, [
+    {log_root, "log"},
+    {colored, false},
+    {handlers,
+      [{lager_console_backend, [{level, debug}]},
+       {lager_file_backend, [{file, "console.log"}, {level, info}, {size, 5242880}, {count, 3}]},
+       {lager_file_backend, [{file, "error.log"}, {level, error}, {size, 5242880}, {count, 3}]}]},
+    {crash_log, "crash.log"},
+    {error_logger_redirect, true}
+  ]}
+].

@@ -5,6 +5,7 @@
 //	easycore-epdg-api owner-show                              who owns this node
 //	easycore-epdg-api owner-release                           take the node back (root, audited)
 //	easycore-epdg-api fingerprint                             the API certificate's SHA-256 fingerprint
+//	easycore-epdg-api merge-overrides KIND RENDERED OVERRIDES  merge the stack settings overrides into a rendered file (install.sh)
 //	easycore-epdg-api version
 package main
 
@@ -28,6 +29,15 @@ func main() {
 		os.Exit(2)
 	}
 	cmd := os.Args[1]
+	if cmd == "merge-overrides" {
+		if len(os.Args) != 5 {
+			fatal("usage: merge-overrides epdg|aaa RENDERED_FILE OVERRIDES_FILE")
+		}
+		if err := mgmt.MergeFiles(os.Args[2], os.Args[3], os.Args[4]); err != nil {
+			fatal(err.Error())
+		}
+		return
+	}
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	var cfg mgmt.Config
 	env := installedEnv(envFile)
