@@ -620,6 +620,11 @@ type upgradeIn struct {
 	// ExpectedCommit pins the ref: the upgrade refuses when the ref resolves to another commit.
 	ExpectedCommit string `json:"expected_commit"`
 	DryRun         bool   `json:"dry_run"`
+	// Release: the version of a staged release bundle (POST /releases) to upgrade to, instead of a ref.
+	Release string `json:"release"`
+	// RestartController says the caller restarts the controller afterwards (POST /ha/restart-controller); it is only
+	// noted in the job log.
+	RestartController bool `json:"restart_controller"`
 	// Bundle: the path of an uploaded git bundle and its sha256 (multipart form).
 	bundle, bundleSHA string
 }
@@ -668,6 +673,28 @@ func (s *Server) upgrade(w http.ResponseWriter, r *http.Request, _ *Owner) {
 			return
 		}
 	} else if !s.decode(w, r, &in) {
+		return
+	}
+	if in.Release != "" {
+		if in.Ref != "" || in.ExpectedCommit != "" || in.bundle != "" {
+			cleanup()
+			s.problem(w, 422, "upgrade.release", "give a release, or a ref with expected_commit, not both")
+			return
+		}
+		if _, err := s.readStaged(in.Release); err != nil {
+			s.problem(w, 404, "release.none", "no such staged release (POST /api/v1/releases first)")
+			return
+		}
+		ha := s.siteVal("NODE_ID") != ""
+		j, err := s.jobs.Submit("upgrade", "Upgrade the kit to release "+in.Release, func(ctx context.Context, jc *JobCtx) error {
+			return s.doUpgradeRelease(ctx, jc, in, ha)
+		})
+		if err != nil {
+			s.problem(w, 429, "busy", err.Error())
+			return
+		}
+		s.audit.Write(AuditEntry{Action: "upgrade", Target: j.ID, Result: "queued", Remote: clientIP(r), Detail: map[string]any{"release": in.Release, "dry_run": in.DryRun}})
+		s.json(w, 202, map[string]any{"job_id": j.ID})
 		return
 	}
 	if !reRef.MatchString(in.Ref) || strings.Contains(in.Ref, "..") {
