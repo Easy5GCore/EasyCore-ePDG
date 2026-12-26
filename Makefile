@@ -8,7 +8,7 @@ VERSION?=1.5.0
 BUILD_DATE?=$(shell date -u +%Y-%m-%dT%H:%M:%SZ)
 LDFLAGS=-X main.version=$(VERSION) -X main.buildDate=$(BUILD_DATE)
 
-.PHONY: build generate tidy test clean install
+.PHONY: build generate tidy test clean install bundle
 
 build: generate
 	install -d $(BIN_DIR)
@@ -32,3 +32,8 @@ install: build
 	install -d /etc/vectorcore/epdg
 	install -d /var/log/vectorcore/epdg
 	install -m 0755 $(BIN_DIR)/$(APP) /opt/vectorcore/epdg/bin/$(APP)
+
+# bundle builds the offline release bundle (kit, images, API, controller, manifest) from a clean checkout:
+# tools/make-bundle.sh --help. BUNDLE_ARGS passes its options, for example BUNDLE_ARGS="--sign-key KEY".
+bundle:
+	tools/make-bundle.sh $(BUNDLE_ARGS)

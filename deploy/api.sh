@@ -4,11 +4,12 @@
 # on the management address only, with a self-signed certificate made here. It does nothing for anyone but the
 # node's owner: claim it with an owner code (see deploy/README.md "Management API").
 #
-#   sudo deploy/api.sh install [--listen IP[:PORT]] [--rebuild] [--new-cert] [--dry-run]
+#   sudo deploy/api.sh install [--listen IP[:PORT]] [--rebuild] [--binary FILE] [--new-cert] [--dry-run]
 #   sudo deploy/api.sh status
 #
 #   --listen A  the address (and port) it listens on; default: MGMT_IP of the site file, port 8443
 #   --rebuild   build the binary even when it is up to date
+#   --binary F  install this binary instead of building one (a release bundle carries it: no Docker, no internet)
 #   --new-cert  make a new certificate (the fingerprint changes: an owner must pin it again)
 #   --dry-run   show what would be done
 #
@@ -20,12 +21,13 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 D=$ROOT/deploy
 SITE=/etc/epdg/site.env
-DRY=0 REBUILD=0 NEWCERT=0 CMD='' LISTEN=''
+DRY=0 REBUILD=0 NEWCERT=0 CMD='' LISTEN='' BINARY=''
 while [ $# -gt 0 ]; do
 	case $1 in
 	--site) SITE=${2:?--site needs a file}; shift 2 ;;
 	--listen) LISTEN=${2:?--listen needs an address}; shift 2 ;;
 	--rebuild) REBUILD=1; shift ;;
+	--binary) BINARY=${2:?--binary needs a file}; shift 2 ;;
 	--new-cert) NEWCERT=1; shift ;;
 	--dry-run) DRY=1; shift ;;
 	-h | --help) sed -n '2,/^set -euo/{/^set -euo/d;/^# shellcheck/d;p}' "$0"; exit 0 ;;
@@ -74,10 +76,19 @@ cmd_install() {
 		echo "the certificate in $ETC/tls (if missing) and $UNIT; enable and start it."
 		return 0
 	fi
-	apt_need docker:docker.io openssl:openssl
+	apt_need openssl:openssl
+	[ -n "$BINARY" ] || apt_need docker:docker.io
 	install -d -m 0755 "$STATE"
 	local out=$STATE/api-$rev
-	if [ "$REBUILD" = 1 ] || [ ! -x "$out/easycore-epdg-api" ]; then
+	if [ -n "$BINARY" ]; then
+		[ -f "$BINARY" ] || die "--binary: no such file $BINARY"
+		rm -rf "$out.tmp"
+		mkdir -p "$out.tmp"
+		install -m 0755 "$BINARY" "$out.tmp/easycore-epdg-api"
+		rm -rf "$out"
+		mv "$out.tmp" "$out"
+		say "using the release bundle's easycore-epdg-api $rev"
+	elif [ "$REBUILD" = 1 ] || [ ! -x "$out/easycore-epdg-api" ]; then
 		rm -rf "$out.tmp"
 		mkdir -p "$out.tmp"
 		say "building easycore-epdg-api $rev (a minute; host networking, as the other builds here)"

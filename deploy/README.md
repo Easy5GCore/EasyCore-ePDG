@@ -284,6 +284,25 @@ HA pair:
 3. Make the standby active (**Make Active** on any EasyCore HA diagram). It starts on the new image. The old active
    node has the new image and files too, and uses them the next time it becomes active.
 
+### Offline: the release bundle
+
+A node that cannot reach the internet upgrades from a **release bundle**. Build it from a clean checkout with
+`make bundle` (`tools/make-bundle.sh --help`; needs Docker): one tarball with the kit as a git bundle of `HEAD`, the two
+`docker save` images under the tags `install.sh` looks for, `easycore-epdg-api`, optionally the controller
+(`--ha-dist DIR`, what `pair.sh controller` builds) and `release.json`, the manifest in EasyCore-HA's release format
+(product `easycore-epdg`, version `<VERSION>+easycore.<rev12>`, the full commit, every file with its sha256).
+`--sign-key FILE` adds `release.sig`, an ed25519 signature of the manifest.
+
+On the node: `POST /api/v1/releases` (the tarball as the body, `X-Release-SHA256` to pin an unsigned bundle) verifies it
+against the keys in `/etc/easycore-epdg/release-keys.d` (or the pin), refuses a tampered file, and stages it under
+`/var/lib/easycore-epdg-api/releases/<version>`; `GET /api/v1/releases` lists and `DELETE /api/v1/releases/{version}`
+deletes. Then `POST /api/v1/upgrade {"release": "<version>"}` runs the documented upgrade from it, as one job: the tree
+is hashed again, the checkout is fetched from the bundle's `kit.bundle` and must be the manifest's commit, the images are
+`docker load`ed (so `install.sh` builds nothing), then `install.sh`, `pair.sh controller --from <bundle>/ha` and
+`pair.sh render` on a pair node, and the API is reinstalled detached with `api.sh install --binary` (the job record
+survives the API's restart). A running `easycore-ha` keeps its old binary until `POST /api/v1/ha/restart-controller`
+(a job; refused on the active node), which EasyManager calls on the old active node after the switchover.
+
 ## Certificates
 
 Phones authenticate with EAP-AKA and do not check the ePDG's certificate, but the ePDG does not start without one,
@@ -357,6 +376,9 @@ and syslog, runs one at a time as a job, and `GET /api/v1/jobs/{id}` has its log
 | `POST /api/v1/ha/init`, `/ha/controller`, `/ha/rekey`, `/ha/leave` | `pair.sh init`, `controller`, `init --force` with the pending key (and a controller restart), and `leave`, as jobs |
 | `POST /api/v1/ha/reseed` | The controller's re-seed of the standby, on its control socket |
 | `GET /api/v1/ha/switchover-key` | The key the packet core signs Make Active with, `{key, key_id}`: HMAC of the pair key, so it opens the signed switchover and nothing else. A secret: owner only, audited with its `key_id`, never logged, never cached. EasyManager gives it to the core (`PUT /ha/cluster/epdg/switchover-key`) |
+| `POST /api/v1/releases`, `GET /api/v1/releases`, `DELETE /api/v1/releases/{version}` | The release bundle store (see "Offline: the release bundle"): a verified upload, the list, delete |
+| `POST /api/v1/ha/restart-controller` | A job: `systemctl restart easycore-ha.service` so it runs the binary an upgrade installed. Refused on the active node |
+| `POST /api/v1/upgrade {release}` | The same upgrade from a staged release bundle: no git fetch from the internet, no image build, no Go build |
 | `POST /api/v1/upgrade` | `ref` + `expected_commit` fetched from github.com/Easy5GCore/EasyCore-ePDG, or an uploaded git bundle with its sha256; then the documented upgrade (`install.sh`, `pair.sh controller`, `pair.sh render`) as a job. A pair is upgraded active first, then Make Active, then the other node, which EasyManager orchestrates |
 | `GET /api/v1/certs`, `POST /certs/regenerate` | The ePDG and AAA certificates and their expiry; new ones through `gen-certs.sh` |
 | `GET`, `PUT`, `POST /api/v1/owner...` | The owner record, rotate the token, release. `GET /owner/nodes` lists both nodes with their API certificate fingerprints; the peer's is read by a TLS handshake with its management address (`fingerprint_source: probe`; EasyManager compares it with the pin it holds) |

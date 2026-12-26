@@ -22,8 +22,9 @@
 #                               /etc/epdg/ha.left-TIME. Refuses while the peer is heard (it would announce the same
 #                               /32); with --dry-run it only checks that. The site file's pair keys are left to the
 #                               caller (the API clears them, then runs network.sh and install.sh as a single host)
-#   controller [--rebuild]      build easycore-ha from EasyCore-HA at the tag pinned in deploy/pair.pin, in a
-#                               golang container with host networking, then install the binary and the units
+#   controller [--rebuild|--from DIR]  build easycore-ha from EasyCore-HA at the tag pinned in deploy/pair.pin, in a
+#                               golang container with host networking, then install the binary and the units.
+#                               --from DIR takes the binary and the units a release bundle carries (no Docker, no internet)
 #   render                      ha0 (systemd-networkd), /etc/epdg/ha/epdg.yaml, /etc/default/easycore-epdg and
 #                               /opt/epdg/compose.ha.yml, from the site file
 #   init [--force]              easycore-ha init: this node's identity and the pair key file (a pending key replaces it)
@@ -46,7 +47,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 D=$ROOT/deploy
 SITE=/etc/epdg/site.env
-DRY=0 PRINT=0 OUT='' ADOPT=0 DIST='' CMD='' REBUILD=0 FORCE=0 PAIRKEY_SRC='' ROTATE=0 RECIPIENT='' PENDING_ONLY=0
+DRY=0 PRINT=0 OUT='' ADOPT=0 DIST='' CMD='' REBUILD=0 FORCE=0 PAIRKEY_SRC='' ROTATE=0 RECIPIENT='' PENDING_ONLY=0 FROM=''
 while [ $# -gt 0 ]; do
 	case $1 in
 	--site) SITE=${2:?--site needs a file}; shift 2 ;;
@@ -57,6 +58,7 @@ while [ $# -gt 0 ]; do
 	--out) OUT=${2:?--out needs a directory}; DRY=1; shift 2 ;;
 	--dist) DIST=${2:?--dist needs a directory}; shift 2 ;;
 	--rebuild) REBUILD=1; shift ;;
+	--from) FROM=${2:?--from needs a directory}; shift 2 ;;
 	--force) FORCE=1; shift ;;
 	--pair-key-file) PAIRKEY_SRC=${2:?--pair-key-file needs a file or -}; shift 2 ;;
 	--rotate) ROTATE=1; shift ;;
@@ -183,8 +185,20 @@ cmd_controller() {
 		echo "epdg-ha-active.target, epdgha.slice) under /etc/systemd/system, then daemon-reload. Nothing is started or enabled."
 		return 0
 	fi
-	apt_need docker:docker.io
-	if [ "$REBUILD" = 1 ] || ! [ -x "$out/easycore-ha" ]; then
+	if [ -n "$FROM" ]; then
+		[ -x "$FROM/easycore-ha" ] || die "--from: no $FROM/easycore-ha"
+		install -d -m 0755 "$STATE"
+		rm -rf "$out.tmp"
+		cp -r "$FROM" "$out.tmp"
+		rm -rf "$out"
+		mv "$out.tmp" "$out"
+		say "using the release bundle's easycore-ha (it must report $tag, as the build does)"
+	else
+		apt_need docker:docker.io
+	fi
+	if [ -n "$FROM" ]; then
+		:
+	elif [ "$REBUILD" = 1 ] || ! [ -x "$out/easycore-ha" ]; then
 		install -d -m 0755 "$STATE"
 		rm -rf "$out.tmp"
 		mkdir -p "$out.tmp"

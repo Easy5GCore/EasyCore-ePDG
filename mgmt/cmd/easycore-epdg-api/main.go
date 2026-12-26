@@ -6,6 +6,8 @@
 //	easycore-epdg-api owner-release                           take the node back (root, audited)
 //	easycore-epdg-api fingerprint                             the API certificate's SHA-256 fingerprint
 //	easycore-epdg-api merge-overrides KIND RENDERED OVERRIDES  merge the stack settings overrides into a rendered file (install.sh)
+//	easycore-epdg-api bundle-manifest DIR VERSION COMMIT [MIN_UPGRADE_FROM]  write DIR/release.json (make bundle)
+//	easycore-epdg-api bundle-sign DIR KEY_FILE                write DIR/release.sig, the signature of release.json
 //	easycore-epdg-api version
 package main
 
@@ -32,6 +34,28 @@ func main() {
 		os.Exit(2)
 	}
 	cmd := os.Args[1]
+	switch cmd {
+	case "bundle-manifest": // bundle-manifest DIR VERSION COMMIT [MIN_UPGRADE_FROM]
+		if len(os.Args) < 5 || len(os.Args) > 6 {
+			fatal("usage: bundle-manifest DIR VERSION COMMIT [MIN_UPGRADE_FROM]")
+		}
+		minFrom := ""
+		if len(os.Args) == 6 {
+			minFrom = os.Args[5]
+		}
+		if err := mgmt.WriteBundleManifest(os.Args[2], os.Args[3], os.Args[4], minFrom); err != nil {
+			fatal(err.Error())
+		}
+		return
+	case "bundle-sign": // bundle-sign DIR KEY_FILE
+		if len(os.Args) != 4 {
+			fatal("usage: bundle-sign DIR KEY_FILE")
+		}
+		if err := mgmt.SignBundleManifest(os.Args[2], os.Args[3]); err != nil {
+			fatal(err.Error())
+		}
+		return
+	}
 	if cmd == "merge-overrides" {
 		if len(os.Args) != 5 {
 			fatal("usage: merge-overrides epdg|aaa RENDERED_FILE OVERRIDES_FILE")

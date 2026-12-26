@@ -39,6 +39,10 @@ type Config struct {
 	// AdminBase is the ePDG admin API's base URL (tests set it); empty: http://EPDG_IP:<api.listen_port>.
 	AdminBase string
 	Now       func() time.Time
+	// Releases is where verified release bundles are staged (default <State>/releases), ReleaseKeys the trusted
+	// release public keys (default <Etc>/release-keys.d).
+	Releases    string
+	ReleaseKeys string
 }
 
 // Defaults fills what is empty.
@@ -55,6 +59,8 @@ func (c Config) Defaults() Config {
 	d(&c.AuditLog, "/var/log/easycore-epdg/api-audit.jsonl")
 	d(&c.LocalSock, "/run/easycore-epdg-api/local.sock")
 	d(&c.Preseed, filepath.Join(c.Etc, "owner-preseed.json"))
+	d(&c.Releases, filepath.Join(c.State, "releases"))
+	d(&c.ReleaseKeys, filepath.Join(c.Etc, "release-keys.d"))
 	d(&c.HAControl, "/run/epdg/ha/control.sock")
 	d(&c.HAPairKey, "/etc/epdg/ha/pair.key")
 	if c.PreseedExtra == nil {
