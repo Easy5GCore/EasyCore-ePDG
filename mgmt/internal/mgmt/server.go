@@ -108,6 +108,12 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/v1/ha/restart-controller", own(s.haRestartController))
 	m.HandleFunc("GET /api/v1/certs", own(s.certs))
 	m.HandleFunc("POST /api/v1/certs/regenerate", own(s.certsRegenerate))
+	m.HandleFunc("PUT /api/v1/certs", own(s.certsPut))
+	m.HandleFunc("GET /api/v1/tls", own(s.tlsGet))
+	m.HandleFunc("POST /api/v1/tls/stage", own(s.tlsStagePost))
+	m.HandleFunc("DELETE /api/v1/tls/stage", own(s.tlsStageDelete))
+	m.HandleFunc("POST /api/v1/tls/activate", own(s.tlsActivate))
+	m.HandleFunc("POST /api/v1/owner/pins/ack", own(s.pinAck))
 	return s.recoverer(m)
 }
 
@@ -125,12 +131,13 @@ func (s *Server) recoverer(h http.Handler) http.Handler {
 
 // Serve listens on cfg.Listen with the API certificate until ctx ends.
 func (s *Server) Serve(ctx context.Context) error {
-	cert, err := tls.LoadX509KeyPair(s.cfg.certFile(), s.cfg.keyFile())
-	if err != nil {
+	// The pair is read from disk at each handshake that follows a change (an activation), so a new key is served without a restart.
+	holder := &certHolder{crt: s.cfg.certFile(), key: s.cfg.keyFile()}
+	if _, err := holder.get(nil); err != nil {
 		return fmt.Errorf("the API certificate (deploy/api.sh install makes it): %w", err)
 	}
 	srv := &http.Server{Addr: s.cfg.Listen, Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
-		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}}
+		TLSConfig: &tls.Config{GetCertificate: holder.get, MinVersion: tls.VersionTLS12}}
 	s.resumePending()
 	s.takePreseed()
 	go s.serveLocal(ctx)

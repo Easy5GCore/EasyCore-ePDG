@@ -1,8 +1,10 @@
 package mgmt
 
 import (
+	"bytes"
 	"context"
 	"crypto/sha256"
+	"crypto/tls"
 	"crypto/x509"
 	"encoding/hex"
 	"encoding/json"
@@ -588,15 +590,7 @@ func (s *Server) certsRegenerate(w http.ResponseWriter, r *http.Request, _ *Owne
 			_ = os.Rename(bak, dir)
 			return err
 		}
-		unit := "easycore-epdg.service"
-		if s.siteVal("NODE_ID") != "" {
-			unit = "epdg-main.service"
-		}
-		if o, _ := s.sh(ctx, "systemctl", "is-active", unit); strings.TrimSpace(o) == "active" {
-			return s.step(ctx, jc, "restart "+unit, Cmd{Name: "systemctl", Args: []string{"restart", unit}})
-		}
-		jc.Logf("%s is not running here (the standby gets the files with the file sync)", unit)
-		return nil
+		return s.restartEpdg(ctx, jc)
 	})
 	if err != nil {
 		s.problem(w, 429, "busy", err.Error())
@@ -604,6 +598,126 @@ func (s *Server) certsRegenerate(w http.ResponseWriter, r *http.Request, _ *Owne
 	}
 	s.audit.Write(AuditEntry{Action: "certs.regenerate", Target: j.ID, Result: "queued", Remote: clientIP(r)})
 	s.json(w, 202, map[string]any{"job_id": j.ID})
+}
+
+// restartEpdg restarts the ePDG's unit when it runs here (the standby gets the files with the file sync).
+func (s *Server) restartEpdg(ctx context.Context, jc *JobCtx) error {
+	unit := "easycore-epdg.service"
+	if s.siteVal("NODE_ID") != "" {
+		unit = "epdg-main.service"
+	}
+	if o, _ := s.sh(ctx, "systemctl", "is-active", unit); strings.TrimSpace(o) == "active" {
+		return s.step(ctx, jc, "restart "+unit, Cmd{Name: "systemctl", Args: []string{"restart", unit}})
+	}
+	jc.Logf("%s is not running here (the standby gets the files with the file sync)", unit)
+	return nil
+}
+
+type certsPutIn struct {
+	CA          string `json:"ca"`
+	Certificate string `json:"certificate"`
+	Key         string `json:"key"`
+	Confirm     bool   `json:"confirm"`
+}
+
+// checkIKECerts checks the ePDG's own IKEv2 certificate: the pair, the validity, the digital-signature key usage
+// TS 33.402 8.2.4.3 needs, and the chain to the CA given (a self-signed certificate is its own CA).
+func checkIKECerts(in certsPutIn, now time.Time) (ca, chain, key []byte, warnings []string, err error) {
+	chain, key, err = checkTLSPair([]byte(in.Certificate), []byte(in.Key), now)
+	if err != nil {
+		return nil, nil, nil, nil, err
+	}
+	pair, _ := tls.X509KeyPair(chain, key)
+	leaf, _ := x509.ParseCertificate(pair.Certificate[0])
+	if leaf.KeyUsage != 0 && leaf.KeyUsage&x509.KeyUsageDigitalSignature == 0 {
+		return nil, nil, nil, nil, errors.New("the certificate has no digitalSignature key usage (TS 33.402 8.2.4.3 needs it)")
+	}
+	inter := x509.NewCertPool()
+	for _, der := range pair.Certificate[1:] {
+		if c, e := x509.ParseCertificate(der); e == nil {
+			inter.AddCert(c)
+		}
+	}
+	roots := x509.NewCertPool()
+	switch {
+	case strings.TrimSpace(in.CA) != "":
+		if !roots.AppendCertsFromPEM([]byte(in.CA)) {
+			return nil, nil, nil, nil, errors.New("ca is not a PEM certificate")
+		}
+		ca = []byte(in.CA)
+	case bytes.Equal(leaf.RawIssuer, leaf.RawSubject):
+		roots.AddCert(leaf)
+		ca = pem.EncodeToMemory(&pem.Block{Type: "CERTIFICATE", Bytes: leaf.Raw})
+	default:
+		return nil, nil, nil, nil, errors.New("give the CA certificate (ca) the certificate chains to")
+	}
+	if _, e := leaf.Verify(x509.VerifyOptions{Roots: roots, Intermediates: inter, CurrentTime: now, KeyUsages: []x509.ExtKeyUsage{x509.ExtKeyUsageAny}}); e != nil {
+		return nil, nil, nil, nil, fmt.Errorf("the certificate does not chain to the CA: %w", e)
+	}
+	if days := int(leaf.NotAfter.Sub(now).Hours() / 24); days < 30 {
+		warnings = append(warnings, fmt.Sprintf("the certificate expires in %d days", days))
+	}
+	return ca, chain, key, warnings, nil
+}
+
+// certsPut installs the ePDG's own IKEv2 certificate, its key and its CA (a private PKI's, say), replacing the ones
+// gen-certs.sh made. The old ones are kept next to them; the ePDG restarts.
+func (s *Server) certsPut(w http.ResponseWriter, r *http.Request, _ *Owner) {
+	var in certsPutIn
+	if !s.decode(w, r, &in) {
+		return
+	}
+	ca, chain, key, warns, err := checkIKECerts(in, s.cfg.Now())
+	if err != nil {
+		s.problem(w, 422, "certs.invalid", err.Error())
+		return
+	}
+	if !in.Confirm {
+		s.problem(w, 422, "certs.confirm", "send confirm:true: the ePDG restarts with this certificate")
+		return
+	}
+	if fq := s.fqdn(); fq != "" {
+		pair, _ := tls.X509KeyPair(chain, key)
+		leaf, _ := x509.ParseCertificate(pair.Certificate[0])
+		if leaf.VerifyHostname(fq) != nil {
+			warns = append(warns, "the certificate does not name the ePDG's FQDN "+fq+" (phones do not check it, other peers may)")
+		}
+	}
+	dir := filepath.Join(s.cfg.Prefix, "certs")
+	j, err := s.jobs.Submit("certs.put", "Install the ePDG's own certificates", func(ctx context.Context, jc *JobCtx) error {
+		bak := dir + ".bak-" + s.cfg.Now().UTC().Format("20060102-150405")
+		jc.Logf("keeping the old certificates in %s", bak)
+		if err := os.Rename(dir, bak); err != nil && !errors.Is(err, os.ErrNotExist) {
+			return err
+		}
+		put := func() error {
+			if err := os.MkdirAll(dir, 0o700); err != nil {
+				return err
+			}
+			for _, f := range []struct {
+				n    string
+				b    []byte
+				mode os.FileMode
+			}{{"ca.crt", ca, 0o644}, {"epdg.crt", chain, 0o644}, {"epdg.key", key, 0o600}} {
+				if err := writeFile(filepath.Join(dir, f.n), f.b, f.mode); err != nil {
+					return err
+				}
+			}
+			return nil
+		}
+		if err := put(); err != nil {
+			_ = os.RemoveAll(dir)
+			_ = os.Rename(bak, dir)
+			return err
+		}
+		return s.restartEpdg(ctx, jc)
+	})
+	if err != nil {
+		s.problem(w, 429, "busy", err.Error())
+		return
+	}
+	s.audit.Write(AuditEntry{Action: "certs.put", Target: j.ID, Result: "queued", Remote: clientIP(r)})
+	s.json(w, 202, map[string]any{"job_id": j.ID, "warnings": append([]string{}, warns...)})
 }
 
 // ---- upgrade
