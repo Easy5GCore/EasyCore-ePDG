@@ -1,0 +1,31 @@
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+# Mode: scoped. One table (easycore_fw); nothing else on the host is touched.
+table inet easycore_fw
+delete table inet easycore_fw
+table inet easycore_fw {
+	chain input {
+		type filter hook input priority 0; policy drop;
+		iif lo accept
+		ct state established,related accept
+		ct state invalid drop
+		meta l4proto ipv6-icmp accept
+		ip protocol icmp icmp type { echo-request, destination-unreachable, time-exceeded } accept
+		udp dport { 3784, 4784 } accept comment "bfd"
+		udp dport { 68 } accept comment "dhcp client"
+		tcp dport { 3868 } accept comment "diameter"
+		tcp dport { 8080 } accept comment "epdg admin api"
+		meta l4proto esp accept comment "esp"
+		udp dport { 2123 } accept comment "gtp-c s2b"
+		udp dport { 2152 } accept comment "gtp-u"
+		tcp dport { 7845 } accept comment "ha file sync"
+		udp dport { 7843 } accept comment "ha heartbeat"
+		tcp dport { 7847 } accept comment "ha image sync"
+		tcp dport { 7846 } accept comment "ha role"
+		udp dport { 500, 4500 } accept comment "ike"
+		ip saddr { 198.51.100.0/24 } tcp dport { 8443 } accept comment "management api"
+		ip protocol 89 accept comment "ospf"
+		iifname "ha0" accept comment "pair link"
+		udp dport { 51999 } accept comment "pair wireguard"
+		ip saddr { 198.51.100.0/24 } tcp dport { 22 } accept comment "ssh"
+	}
+}

@@ -23,12 +23,23 @@ import (
 )
 
 func (s *Server) listJobs(w http.ResponseWriter, r *http.Request, _ *Owner) {
-	s.json(w, 200, map[string]any{"jobs": s.jobs.List()})
+	jobs := make([]any, 0)
+	for _, j := range s.jobs.List() {
+		jobs = append(jobs, j)
+	}
+	for _, v := range s.os.views() {
+		jobs = append(jobs, v)
+	}
+	s.json(w, 200, map[string]any{"jobs": jobs})
 }
 
 func (s *Server) getJob(w http.ResponseWriter, r *http.Request, _ *Owner) {
 	j, ok := s.jobs.Get(r.PathValue("id"))
 	if !ok {
+		if hj, err := s.os.store.Job(r.PathValue("id")); err == nil {
+			s.json(w, 200, jobView(*hj))
+			return
+		}
 		s.problem(w, 404, "job.none", "no such job (the last 100 are kept)")
 		return
 	}

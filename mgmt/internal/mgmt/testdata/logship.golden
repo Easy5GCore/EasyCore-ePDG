@@ -1,0 +1,3 @@
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+# central
+*.* @@198.51.100.40:514

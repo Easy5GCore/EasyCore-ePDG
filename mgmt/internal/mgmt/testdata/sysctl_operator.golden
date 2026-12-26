@@ -1,0 +1,3 @@
+# Managed by Easy5GCore (oscfg). Changes made here are overwritten by the API.
+net.core.rmem_max = 26214400
+vm.swappiness = 20

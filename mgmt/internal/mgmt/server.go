@@ -11,8 +11,8 @@ import (
 	"net/http"
 	"path/filepath"
 	"sync"
-	"time"
 
+	"github.com/Easy5GCore/EasyCore-HA/hostjob"
 	"github.com/Easy5GCore/EasyCore-HA/ownerclaim"
 )
 
@@ -32,6 +32,10 @@ type Server struct {
 	probe func(ctx context.Context, addr string) (string, error)
 	// reseed asks the HA controller for a re-seed (tests replace it).
 	reseed func(ctx context.Context) (string, error)
+	// host and os are the operating-system settings (oshost.go, osjobs.go).
+	host   osHost
+	os     *osJobs
+	lmKick chan struct{}
 }
 
 // New makes a server. run nil runs commands on the host.
@@ -46,6 +50,7 @@ func New(cfg Config, run Runner, log *slog.Logger) *Server {
 	a := NewAudit(cfg.AuditLog, cfg.Now)
 	s := &Server{cfg: cfg, run: run, audit: a, log: log, rl: map[string]bucket{}}
 	s.jobs = NewJobs(cfg.Now, a, filepath.Join(cfg.State, "jobs"))
+	s.initOS(realHost{}, hostjob.OSFS{}, hostjob.ExecSystemd{}, hostjob.SystemClock{})
 	return s
 }
 
@@ -114,6 +119,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("DELETE /api/v1/tls/stage", own(s.tlsStageDelete))
 	m.HandleFunc("POST /api/v1/tls/activate", own(s.tlsActivate))
 	m.HandleFunc("POST /api/v1/owner/pins/ack", own(s.pinAck))
+	s.osRoutes(m, own)
 	return s.recoverer(m)
 }
 
@@ -136,23 +142,14 @@ func (s *Server) Serve(ctx context.Context) error {
 	if _, err := holder.get(nil); err != nil {
 		return fmt.Errorf("the API certificate (deploy/api.sh install makes it): %w", err)
 	}
-	srv := &http.Server{Addr: s.cfg.Listen, Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
-		TLSConfig: &tls.Config{GetCertificate: holder.get, MinVersion: tls.VersionTLS12}}
+	tlsCfg := &tls.Config{GetCertificate: holder.get, MinVersion: tls.VersionTLS12}
 	s.resumePending()
 	s.takePreseed()
 	go s.serveLocal(ctx)
 	go s.runRole(ctx)
-	go func() {
-		<-ctx.Done()
-		sc, c := context.WithTimeout(context.Background(), 5*time.Second)
-		defer c()
-		_ = srv.Shutdown(sc)
-	}()
-	s.log.Info("easycore-epdg-api listening", "addr", s.cfg.Listen, "version", Version)
-	if err := srv.ListenAndServeTLS("", ""); !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	go s.reconcileLoop(ctx)
+	s.log.Info("easycore-epdg-api starting", "addr", s.cfg.Listen, "version", Version)
+	return s.serveListeners(ctx, tlsCfg)
 }
 
 // ---- answers
