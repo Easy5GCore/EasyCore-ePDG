@@ -311,8 +311,7 @@ The code names the node's management address and its certificate fingerprint. In
 `api.sh status` printed. By API: `POST /api/v1/cluster/own` on EasyManager with
 `{"product": "epdg", "node": "a", "code": "eepdg-owner1:..."}`. **Each node of a pair is claimed with its own code** (no
 owner record is copied between the nodes: a claim on one node never depends on the other being up). A pair is owned
-when both are; with one it is "Partly Owned". A single ePDG is claimed as node `a` (EasyManager reads it "Partly
-Owned" today, a known gap).
+when both are; with one it is "Partly Owned". A single ePDG is claimed as node `a` and reads "Owned".
 
 The code is made on the node only, by design: as root (`easycore-epdg-api owner-code`, or `owner-code -json` for
 `{"code", "expires", "address", "fingerprint"}`), which asks the running API through its **root socket**
