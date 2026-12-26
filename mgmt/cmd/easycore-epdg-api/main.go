@@ -9,12 +9,14 @@
 package main
 
 import (
+	"bufio"
 	"context"
 	"flag"
 	"fmt"
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"syscall"
 
 	"github.com/Easy5GCore/EasyCore-ePDG/mgmt/internal/mgmt"
@@ -28,8 +30,9 @@ func main() {
 	cmd := os.Args[1]
 	fs := flag.NewFlagSet(cmd, flag.ExitOnError)
 	var cfg mgmt.Config
-	fs.StringVar(&cfg.Listen, "listen", os.Getenv("EPDG_API_LISTEN"), "management address and port (192.0.2.101:8443)")
-	fs.StringVar(&cfg.Kit, "kit", os.Getenv("EPDG_KIT"), "the EasyCore-ePDG checkout")
+	env := installedEnv(envFile)
+	fs.StringVar(&cfg.Listen, "listen", env("EPDG_API_LISTEN"), "management address and port (192.0.2.101:8443)")
+	fs.StringVar(&cfg.Kit, "kit", env("EPDG_KIT"), "the EasyCore-ePDG checkout")
 	fs.StringVar(&cfg.Etc, "etc", "", "state directory of the owner record (default /etc/easycore-epdg)")
 	fs.StringVar(&cfg.Site, "site", "", "the site file (default /etc/epdg/site.env)")
 	_ = fs.Parse(os.Args[2:])
@@ -79,3 +82,35 @@ func main() {
 }
 
 func fatal(m string) { fmt.Fprintln(os.Stderr, "easycore-epdg-api:", m); os.Exit(1) }
+
+// envFile is the environment deploy/api.sh writes for the service.
+var envFile = "/etc/easycore-epdg/api.env"
+
+// installedEnv returns a lookup that prefers the process environment and
+// falls back to the installed api.env, so the root commands run by hand
+// (owner-code, owner-show, owner-release, fingerprint) know the listen
+// address and kit the service uses without repeating them as flags.
+func installedEnv(path string) func(string) string {
+	file := map[string]string{}
+	if f, err := os.Open(path); err == nil {
+		defer f.Close()
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			k, v, ok := strings.Cut(line, "=")
+			if !ok {
+				continue
+			}
+			file[strings.TrimSpace(k)] = strings.Trim(strings.TrimSpace(v), `"'`)
+		}
+	}
+	return func(key string) string {
+		if v := os.Getenv(key); v != "" {
+			return v
+		}
+		return file[key]
+	}
+}
