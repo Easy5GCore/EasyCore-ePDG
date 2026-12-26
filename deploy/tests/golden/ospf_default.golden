@@ -1,0 +1,5 @@
+interface ens19
+ ip ospf area 0.0.0.0
+ ip ospf network broadcast
+ ip ospf priority 0
+exit

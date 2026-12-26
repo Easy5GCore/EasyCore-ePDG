@@ -14,6 +14,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -23,7 +24,7 @@ import (
 type Field struct {
 	Key      string `json:"key"`
 	Group    string `json:"group" doc:"service, plmn, data plane, network, pair"`
-	Kind     string `json:"kind" doc:"ipv4, ipv4list, cidrlist, iface, int, enum, text, wgkey, plmn"`
+	Kind     string `json:"kind" doc:"ipv4, ipv4list, cidrlist, iface, int, enum, text, wgkey, plmn, ospfkey"`
 	Label    string `json:"label"`
 	Help     string `json:"help"`
 	Required bool   `json:"required"`
@@ -53,6 +54,10 @@ var Fields = []Field{
 	{Key: "OSPF_AREA", Group: "network", Kind: "text", Label: "OSPF Area", Default: "0.0.0.0", Network: true},
 	{Key: "OSPF_IMPORT_NETS", Group: "network", Kind: "cidrlist", Label: "OSPF Import Networks", Help: "Networks whose /32s OSPF may install here. Space separated.", Network: true},
 	{Key: "OSPF_DENY_NETS", Group: "network", Kind: "cidrlist", Label: "OSPF Deny Networks", Help: "Networks OSPF must never install (UE pools).", Network: true},
+	{Key: "OSPF_AUTH_KEY", Group: "network", Kind: "ospfkey", Label: "OSPF Authentication Key", Help: "A message-digest (MD5) key for the transit link, 1 to 16 characters; the same on every router of the link. Empty: no authentication.", Network: true, Secret: true},
+	{Key: "OSPF_HELLO", Group: "network", Kind: "int", Label: "OSPF Hello Interval", Help: "Seconds, 1 to 65535. Empty: the default (10).", Network: true},
+	{Key: "OSPF_DEAD", Group: "network", Kind: "int", Label: "OSPF Dead Interval", Help: "Seconds, 1 to 65535, longer than the hello interval. Empty: the default (40).", Network: true},
+	{Key: "OSPF_COST", Group: "network", Kind: "int", Label: "OSPF Interface Cost", Help: "1 to 65535. Empty: the default.", Network: true},
 	{Key: "SERVICE_IPS_EXTRA", Group: "network", Kind: "ipv4list", Label: "Extra Service Addresses", Help: "More service /32s on svc0; they float with the pair.", Network: true},
 	{Key: "NODE_LOOPBACK", Group: "network", Kind: "ipv4", Label: "Node Loopback", Help: "This node's own /32, announced into OSPF. Required on a pair node.", PerNode: true, Network: true},
 	{Key: "WIFI_ROUTES", Group: "network", Kind: "cidrlist", Label: "Wi-Fi Routes", Help: "The phones' Wi-Fi networks, reached through the transit gateway.", Network: true},
@@ -119,6 +124,8 @@ var (
 	reIface = regexp.MustCompile(`^[A-Za-z0-9_.-]{1,15}$`)
 	reWG    = regexp.MustCompile(`^[A-Za-z0-9+/]{43}=$`)
 	reName  = regexp.MustCompile(`^[A-Za-z0-9][A-Za-z0-9.-]{0,62}$`)
+	// reOSPFKey is what deploy/network.sh accepts as the key of "ip ospf message-digest-key": FRR takes at most 16 characters.
+	reOSPFKey = regexp.MustCompile(`^[A-Za-z0-9._+/=@%^~:,-]{1,16}$`)
 )
 
 func cidrOK(c string) bool { _, err := netip.ParsePrefix(c); return err == nil }
@@ -160,6 +167,16 @@ func validateValue(f Field, v string) error {
 		}
 		if f.Key == "TRANSIT_PREFIX" && n > 32 {
 			return errors.New("must be 0 to 32")
+		}
+		switch f.Key {
+		case "OSPF_HELLO", "OSPF_DEAD", "OSPF_COST":
+			if n < 1 {
+				return errors.New("must be 1 to 65535")
+			}
+		}
+	case "ospfkey":
+		if !reOSPFKey.MatchString(v) {
+			return errors.New("must be 1 to 16 characters (letters, digits and . _ + / = @ % ^ ~ : , -)")
 		}
 	case "enum":
 		for _, e := range f.Enum {
@@ -204,6 +221,18 @@ func validateSite(vals map[string]string) []string {
 	}
 	if vals["EPDG_IP"] != "" && vals["EPDG_IP"] == vals["AAA_IP"] {
 		errs = append(errs, "EPDG_IP and AAA_IP must be two addresses")
+	}
+	if vals["OSPF_HELLO"] != "" || vals["OSPF_DEAD"] != "" {
+		hello, dead := 10, 40
+		if v, err := strconv.Atoi(vals["OSPF_HELLO"]); err == nil {
+			hello = v
+		}
+		if v, err := strconv.Atoi(vals["OSPF_DEAD"]); err == nil {
+			dead = v
+		}
+		if dead <= hello {
+			errs = append(errs, fmt.Sprintf("OSPF_DEAD (%d) must be longer than OSPF_HELLO (%d); the defaults are 40 and 10", dead, hello))
+		}
 	}
 	if vals["NODE_ID"] != "" {
 		for _, k := range []string{"MGMT_IP", "TRANSIT_IP", "NODE_LOOPBACK", "LINK_IP", "UPSTREAM_RID", "PEER_NODE_NAME", "PEER_MGMT_IP", "PEER_TRANSIT_IP", "PEER_LOOPBACK", "PEER_LINK_IP"} {
@@ -389,7 +418,11 @@ func (s *Server) writeSettings(in putSettingsIn) (map[string]any, int, string, s
 		return map[string]any{"changed": changed, "hash": sha(raw)}, 200, "", ""
 	}
 	out := renderSite(string(raw), next, changed)
-	if err := writeFile(s.cfg.Site, []byte(out), 0o644); err != nil {
+	mode := os.FileMode(0o644)
+	if next["OSPF_AUTH_KEY"] != "" {
+		mode = 0o600 // the OSPF key is a secret; only root's scripts read the site file
+	}
+	if err := writeFile(s.cfg.Site, []byte(out), mode); err != nil {
 		return nil, 500, "internal", err.Error()
 	}
 	if _, err := os.Stat(s.baseFile()); err != nil {
@@ -675,7 +708,11 @@ func (s *Server) revert(why string) bool {
 		return true // nothing was applied before: nothing to go back to
 	}
 	_, _ = s.jobs.Submit("settings.revert", "Put the previous network settings back ("+why+")", func(ctx context.Context, jc *JobCtx) error {
-		if err := writeFile(s.cfg.Site, []byte(p.Prev), 0o644); err != nil {
+		mode := os.FileMode(0o644)
+		if strings.Contains(p.Prev, "\nOSPF_AUTH_KEY=") {
+			mode = 0o600
+		}
+		if err := writeFile(s.cfg.Site, []byte(p.Prev), mode); err != nil {
 			return err
 		}
 		_ = writeFile(s.baseFile(), []byte(p.Prev), 0o600)
