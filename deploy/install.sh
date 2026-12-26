@@ -16,6 +16,8 @@
 #                keep what you edited by hand), then install as above; see deploy/README.md "Backup and restore"
 #   --passphrase-file F | --identity F   how to decrypt the backup (a passphrase file, or an age identity file)
 #   --node a|b   with --restore: the node letter this host must be (default: its own, if it has one)
+#   --release-owner  as root: take this host back from EasyManager, which owns it once its management API is claimed
+#   --no-api     do not install the management API (deploy/api.sh); it is skipped when run by EasyManager
 #   --force      with --restore: accept a backup of the other node letter
 #
 # PREFIX (default /opt/epdg) and EPDG_PROJECT (default epdg) can be set in the environment.
@@ -28,13 +30,15 @@ D=$ROOT/deploy
 PREFIX=${PREFIX:-/opt/epdg}
 PROJECT=${EPDG_PROJECT:-epdg}
 SITE=/etc/epdg/site.env
-HA=0 REBUILD=0 DRY=0 RESTORE='' RPASS='' RIDENT='' FORCE=0 NODE_WANT=''
+NOAPI=0 HA=0 REBUILD=0 DRY=0 RESTORE='' RPASS='' RIDENT='' FORCE=0 NODE_WANT=''
 while [ $# -gt 0 ]; do
 	case $1 in
 	--site) SITE=${2:?--site needs a file}; shift 2 ;;
 	--ha) HA=1; shift ;;
 	--rebuild) REBUILD=1; shift ;;
 	--dry-run) DRY=1; shift ;;
+	--no-api) NOAPI=1; shift ;;
+	--release-owner) RELEASE_OWNER=1; shift ;;
 	--restore) RESTORE=${2:?--restore needs a backup file}; shift 2 ;;
 	--passphrase-file) RPASS=${2:?--passphrase-file needs a file}; shift 2 ;;
 	--identity) RIDENT=${2:?--identity needs a file}; shift 2 ;;
@@ -46,6 +50,7 @@ while [ $# -gt 0 ]; do
 done
 # shellcheck source=lib.sh
 . "$D/lib.sh"
+[ "$DRY" = 1 ] || owner_guard
 [ "$(id -u)" = 0 ] || [ "$DRY" = 1 ] || die "run as root"
 
 # --- a restore puts the backup's files back first (the site file included), then the install below runs
@@ -174,7 +179,19 @@ install -d -m 0755 "$PREFIX/run/epdg-log" "$PREFIX/run/aaa-log" /var/lib/epdg/st
 sysctl -q -p /etc/sysctl.d/90-easycore-epdg.conf
 systemctl daemon-reload
 
+# --- the management API (deploy/api.sh): the door EasyManager owns this host through. It is not touched when
+# EasyManager itself runs this script (the API restarts itself at the end of an upgrade job, detached).
+install_api() {
+	[ "$NOAPI" = 0 ] && [ -z "${EASYCORE_MANAGED_BY:-}" ] || return 0
+	if [ -z "$MGMT_IP" ]; then
+		echo "note: MGMT_IP is not set in $SITE, so the management API is not installed; run deploy/api.sh install --listen IP when you want it" >&2
+		return 0
+	fi
+	"$D/api.sh" --site "$SITE" install || echo "note: the management API did not install; run deploy/api.sh install" >&2
+}
+
 if [ "$HA" = 1 ]; then
+	install_api
 	if systemctl is-enabled -q easycore-epdg.service 2>/dev/null; then
 		systemctl disable -q easycore-epdg.service
 		echo "disabled easycore-epdg.service: on a pair node only easycore-ha starts the stack" >&2
@@ -204,6 +221,7 @@ EOF
 	exit 0
 fi
 
+install_api
 for ip in "$EPDG_IP" "$AAA_IP"; do
 	ip -4 -o addr show | grep -q " $ip/" || echo "note: $ip is not on an interface of this host; the ePDG and the AAA bind it" >&2
 done

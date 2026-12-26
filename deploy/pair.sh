@@ -18,6 +18,7 @@
 #   --site FILE  the host's settings (default /etc/epdg/site.env)
 #   --adopt      take over files this kit never wrote (a host set up by hand): each is replaced and kept as
 #                <file>.pre-kit. Files the kit wrote and you edited since are still kept
+#   --release-owner  as root: take this host back from EasyManager (state-changing commands refuse while it owns the host)
 #   --dry-run    change nothing: show what would be done, and how rendered files differ from installed ones
 #   --print      with render: print the rendered files (no root needed)
 #   --out DIR    with render: write the rendered files under DIR at their target paths
@@ -37,6 +38,7 @@ while [ $# -gt 0 ]; do
 	--site) SITE=${2:?--site needs a file}; shift 2 ;;
 	--adopt) ADOPT=1; shift ;;
 	--dry-run) DRY=1; shift ;;
+	--release-owner) RELEASE_OWNER=1; shift ;;
 	--print) DRY=1 PRINT=1; shift ;;
 	--out) OUT=${2:?--out needs a directory}; DRY=1; shift 2 ;;
 	--dist) DIST=${2:?--dist needs a directory}; shift 2 ;;
@@ -51,6 +53,7 @@ done
 [ -n "$CMD" ] || { sed -n '2,/^set -euo/{/^set -euo/d;/^# shellcheck/d;p}' "$0"; exit 2; }
 # shellcheck source=lib.sh
 . "$D/lib.sh"
+case $CMD in status) ;; *) [ "$DRY" = 1 ] || owner_guard ;; esac
 [ "$(id -u)" = 0 ] || [ "$DRY" = 1 ] || die "run as root"
 
 HAD=/etc/epdg/ha
