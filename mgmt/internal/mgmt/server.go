@@ -131,7 +131,7 @@ func (s *Server) Serve(ctx context.Context) error {
 func (s *Server) json(w http.ResponseWriter, code int, v any) {
 	w.Header().Set("Content-Type", "application/json")
 	w.WriteHeader(code)
-	_ = json.NewEncoder(w).Encode(v)
+	_ = json.NewEncoder(w).Encode(emptyLists(v))
 }
 
 // problem is an error answer (the shape the other Easy products use: detail and code).
