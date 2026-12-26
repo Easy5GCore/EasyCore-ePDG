@@ -151,7 +151,7 @@ X
 	printf ' ip ospf network broadcast\n ip ospf priority 0\nexit\n!\n'
 	printf 'interface svc0\n ip ospf area %s\n ip ospf passive\nexit\n!\n' "$OSPF_AREA"
 	if [ -n "$NODE_LOOPBACK" ]; then printf 'interface dummy-node\n ip ospf area %s\n ip ospf passive\nexit\n!\n' "$OSPF_AREA"; fi
-	printf 'router ospf\n ospf router-id %s\nexit\n!\nend\n' "$TRANSIT_IP"
+	printf 'router ospf\n ospf router-id %s\n timers throttle lsa all 100\nexit\n!\nend\n' "$TRANSIT_IP"
 } >"$ST/frr.conf"
 
 # On a pair node easycore-ha keeps one "ip ospf cost" line on svc0 in frr.conf (the floating cost). Carry it over
