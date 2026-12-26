@@ -304,6 +304,12 @@ and syslog, runs one at a time as a job, and `GET /api/v1/jobs/{id}` has its log
 | `GET /api/v1/certs`, `POST /certs/regenerate` | The ePDG and AAA certificates and their expiry; new ones through `gen-certs.sh` |
 | `GET`, `PUT`, `POST /api/v1/owner...` | The owner record, rotate the token, release |
 
+A standalone node (no `NODE_ID`: one ePDG, no pair, no failover, still L3 and owned by EasyManager as node `a`) has no
+`easycore-ha`, so the API answers the public role document the packet core reads for its cluster view
+(`GET http://<MGMT_IP>:7846/ha/role`: one node `a`, `role` single, not paired, the service addresses it holds). It serves
+it only while `NODE_ID` is empty and gives the port up within 10 s when the node gets a pair identity (`easycore-ha` then
+serves the role). Set the node's management address on the core with `PUT /ha/cluster/epdg` (one address).
+
 The API's own state: `/etc/easycore-epdg` (owner, certificate) and `/var/lib/easycore-epdg-api` (settings bases, the
 pending network revert). Documentation addresses only: `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`.
 

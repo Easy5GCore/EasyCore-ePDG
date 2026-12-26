@@ -445,3 +445,33 @@ func TestSettingsSecretsAreRedacted(t *testing.T) {
 		t.Fatal("a secret field was not redacted")
 	}
 }
+
+// A standalone node (no NODE_ID) answers the role document the packet core
+// reads for its cluster view: one node a, not paired, the service addresses;
+// a pair node (NODE_ID set) does not.
+func TestStandaloneRoleDocument(t *testing.T) {
+	e := newEnv(t)
+	site := "EPDG_IP=192.0.2.60\nAAA_IP=192.0.2.61\nNODE_NAME=epdg-00101\nMGMT_IP=192.0.2.62\nTRANSIT_IP=198.51.100.62\nNODE_LOOPBACK=203.0.113.62\n"
+	if err := os.WriteFile(e.s.cfg.Site, []byte(site), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.run.answer["systemctl show easycore-epdg.service -p ActiveState"] = "ActiveState=active\n"
+	rec := httptest.NewRecorder()
+	e.s.roleHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/ha/role", nil))
+	var d roleDoc
+	if rec.Code != 200 || json.Unmarshal(rec.Body.Bytes(), &d) != nil {
+		t.Fatalf("role: %d %s", rec.Code, rec.Body)
+	}
+	if d.Paired || d.Node != "a" || d.Role != "single" || d.Hostname != "epdg-00101" || d.Management != "192.0.2.62" || d.Transit != "198.51.100.62" ||
+		len(d.Floating) != 2 || d.Floating[0] != "192.0.2.60" || d.Floating[1] != "192.0.2.61" {
+		t.Fatalf("document %+v", d)
+	}
+	if err := os.WriteFile(e.s.cfg.Site, []byte(site+"NODE_ID=a\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	rec = httptest.NewRecorder()
+	e.s.roleHandler().ServeHTTP(rec, httptest.NewRequest("GET", "/ha/role", nil))
+	if rec.Code != 404 {
+		t.Fatalf("a pair node answers the role itself: %d", rec.Code)
+	}
+}
