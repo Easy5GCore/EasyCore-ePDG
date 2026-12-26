@@ -101,21 +101,50 @@ type env struct {
 	cl  *http.Client
 }
 
-func newEnv(t *testing.T) *env {
+func newEnv(t *testing.T) *env { return newEnvWith(t, nil) }
+
+// newEnvWith is newEnv with a runner of the test's own (nil: the fake one). tweak changes the config before the server is made.
+func newEnvWith(t *testing.T, real Runner, tweak ...func(*Config)) *env {
 	t.Helper()
 	dir := t.TempDir()
 	cert := selfSigned(t, filepath.Join(dir, "etc"))
 	run := &fakeRunner{answer: map[string]string{}, fail: map[string]bool{}}
 	cfg := Config{Kit: filepath.Join(dir, "kit"), Etc: filepath.Join(dir, "etc"), State: filepath.Join(dir, "state"), Prefix: filepath.Join(dir, "opt"),
-		Site: filepath.Join(dir, "site.env"), AuditLog: filepath.Join(dir, "audit.jsonl"), ConfirmWindow: 300 * time.Millisecond}
+		Site: filepath.Join(dir, "site.env"), AuditLog: filepath.Join(dir, "audit.jsonl"), ConfirmWindow: 300 * time.Millisecond,
+		LocalSock: filepath.Join(dir, "run", "local.sock"), HAControl: filepath.Join(dir, "run", "control.sock"), HAPairKey: filepath.Join(dir, "ha", "pair.key")}
+	for _, f := range tweak {
+		f(&cfg)
+	}
 	if err := os.WriteFile(cfg.Site, []byte(siteText), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	s := New(cfg, run, slog.New(slog.NewTextHandler(io.Discard, nil)))
+	var r Runner = run
+	if real != nil {
+		r = real
+	}
+	s := New(cfg, r, slog.New(slog.NewTextHandler(io.Discard, nil)))
 	ts := httptest.NewUnstartedServer(s.Handler())
 	ts.TLS = &tls.Config{Certificates: []tls.Certificate{cert}}
 	ts.StartTLS()
 	t.Cleanup(ts.Close)
+	// jobs write their files under the state directory: let them finish before the directory is removed
+	t.Cleanup(func() {
+		s.netMu.Lock()
+		if s.pend != nil && s.pend.timer != nil {
+			s.pend.timer.Stop()
+		}
+		s.netMu.Unlock()
+		for i := 0; i < 300; i++ {
+			busy := false
+			for _, j := range s.jobs.List() {
+				busy = busy || j.State == JobQueued || j.State == JobRunning
+			}
+			if !busy {
+				return
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+	})
 	s.cfg.Listen = strings.TrimPrefix(ts.URL, "https://")
 	return &env{s: s, ts: ts, run: run, dir: dir, cl: &http.Client{Transport: &http.Transport{TLSClientConfig: &tls.Config{InsecureSkipVerify: true}}}}
 }

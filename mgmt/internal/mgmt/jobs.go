@@ -8,6 +8,8 @@ import (
 	"log/syslog"
 	"os"
 	"path/filepath"
+	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -21,7 +23,10 @@ const (
 	JobFailed  = "failed"
 )
 
-const maxLogLines = 400
+const (
+	maxLogLines = 400
+	maxJobs     = 100
+)
 
 // Job is one operation. Writes run one at a time, as jobs.
 type Job struct {
@@ -56,9 +61,13 @@ func (c *JobCtx) Write(p []byte) (int, error) {
 func (c *JobCtx) Logf(f string, a ...any) {
 	c.m.mu.Lock()
 	defer c.m.mu.Unlock()
-	c.j.Log = append(c.j.Log, fmt.Sprintf(f, a...))
+	line := fmt.Sprintf(f, a...)
+	c.j.Log = append(c.j.Log, line)
 	if len(c.j.Log) > maxLogLines {
 		c.j.Log = c.j.Log[len(c.j.Log)-maxLogLines:]
+	}
+	if strings.HasPrefix(line, "== ") {
+		c.m.saveLocked(c.j) // a step marker: the file shows how far the job got if the API dies here
 	}
 }
 
@@ -70,6 +79,7 @@ func (c *JobCtx) SetResult(k string, v any) {
 		c.j.Result = map[string]any{}
 	}
 	c.j.Result[k] = v
+	c.m.saveLocked(c.j)
 }
 
 // ErrBusy: the queue is full.
@@ -86,11 +96,18 @@ type Jobs struct {
 	audit *Audit
 	// opMu is held by every write, running as a job or inline (RunSync).
 	opMu sync.Mutex
+	// dir keeps one file per job (empty: memory only), so the jobs outlive an API restart.
+	dir string
 }
 
-// NewJobs starts the worker.
-func NewJobs(now func() time.Time, a *Audit) *Jobs {
-	m := &Jobs{byID: map[string]*Job{}, queue: make(chan *Job, 16), now: now, audit: a}
+// ErrInterrupted is the error a job gets when the API restarted while it ran.
+const ErrInterrupted = "the API restarted while this job ran, so its result is unknown: check the node (GET /api/v1/status, /api/v1/ha) and run it again if it did not finish"
+
+// NewJobs starts the worker. dir (when not empty) keeps the jobs on disk: the last maxJobs are read back, and one
+// that was queued or running when the API stopped is marked failed (ErrInterrupted), because nothing resumes it.
+func NewJobs(now func() time.Time, a *Audit, dir string) *Jobs {
+	m := &Jobs{byID: map[string]*Job{}, queue: make(chan *Job, 16), now: now, audit: a, dir: dir}
+	m.load()
 	go func() {
 		for j := range m.queue {
 			m.exec(j)
@@ -105,6 +122,7 @@ func (m *Jobs) exec(j *Job) {
 	m.mu.Lock()
 	t := m.now().UTC()
 	j.State, j.Started = JobRunning, &t
+	m.saveLocked(j)
 	m.mu.Unlock()
 	err := j.run(context.Background(), &JobCtx{m: m, j: j})
 	m.mu.Lock()
@@ -115,12 +133,12 @@ func (m *Jobs) exec(j *Job) {
 	} else {
 		j.State = JobDone
 	}
-	snap := j.Error
-	m.mu.Unlock()
 	res := "ok"
-	if snap != "" {
-		res = "failed: " + snap
+	if j.Error != "" {
+		res = "failed: " + j.Error
 	}
+	m.saveLocked(j)
+	m.mu.Unlock()
 	m.audit.Write(AuditEntry{Action: j.Kind + ".done", Target: j.ID, Result: res})
 }
 
@@ -131,10 +149,11 @@ func (m *Jobs) Submit(kind, title string, run func(ctx context.Context, j *JobCt
 	j := &Job{ID: fmt.Sprintf("%d-%d", m.now().Unix(), m.seq), Kind: kind, Title: title, State: JobQueued, Created: m.now().UTC(), Log: []string{}, run: run}
 	m.byID[j.ID] = j
 	m.order = append(m.order, j.ID)
-	if len(m.order) > 100 {
-		delete(m.byID, m.order[0])
+	if len(m.order) > maxJobs {
+		m.dropLocked(m.order[0])
 		m.order = m.order[1:]
 	}
+	m.saveLocked(j)
 	m.mu.Unlock()
 	select {
 	case m.queue <- j:
@@ -142,6 +161,7 @@ func (m *Jobs) Submit(kind, title string, run func(ctx context.Context, j *JobCt
 	default:
 		m.mu.Lock()
 		j.State, j.Error = JobFailed, ErrBusy.Error()
+		m.saveLocked(j)
 		m.mu.Unlock()
 		return nil, ErrBusy
 	}
@@ -164,6 +184,7 @@ func (m *Jobs) Get(id string) (Job, bool) {
 	}
 	c := *j
 	c.Log = append([]string{}, j.Log...)
+	c.Result = copyResult(j.Result) // the answer encoder fixes empty lists in place: never on the running job's map
 	return c, true
 }
 
@@ -175,6 +196,7 @@ func (m *Jobs) List() []Job {
 	for i := len(m.order) - 1; i >= 0; i-- {
 		c := *m.byID[m.order[i]]
 		c.Log = nil
+		c.Result = copyResult(c.Result)
 		out = append(out, c)
 	}
 	return out
@@ -234,4 +256,88 @@ func (a *Audit) Write(e AuditEntry) {
 	if a.sl != nil {
 		_ = a.sl.Info(string(b))
 	}
+}
+
+// ---- the job files
+
+func (m *Jobs) file(id string) string { return filepath.Join(m.dir, id+".json") }
+
+// saveLocked writes the job's file (m.mu is held). A job file never holds a secret: the logs are the scripts' own
+// output, which never prints a key, and the results are ids and names.
+func (m *Jobs) saveLocked(j *Job) {
+	if m.dir == "" {
+		return
+	}
+	c := *j
+	b, err := json.Marshal(c)
+	if err != nil {
+		return
+	}
+	_ = writeFile(m.file(j.ID), b, 0o600)
+}
+
+func (m *Jobs) dropLocked(id string) {
+	delete(m.byID, id)
+	if m.dir != "" {
+		_ = os.Remove(m.file(id))
+	}
+}
+
+// load reads the job files back.
+func (m *Jobs) load() {
+	if m.dir == "" {
+		return
+	}
+	files, _ := filepath.Glob(filepath.Join(m.dir, "*.json"))
+	var all []*Job
+	for _, f := range files {
+		b, err := os.ReadFile(f)
+		if err != nil {
+			continue
+		}
+		var j Job
+		if json.Unmarshal(b, &j) != nil || j.ID == "" {
+			_ = os.Remove(f)
+			continue
+		}
+		if j.Log == nil {
+			j.Log = []string{}
+		}
+		all = append(all, &j)
+	}
+	sort.Slice(all, func(a, b int) bool {
+		if !all[a].Created.Equal(all[b].Created) {
+			return all[a].Created.Before(all[b].Created)
+		}
+		return all[a].ID < all[b].ID
+	})
+	for _, j := range all {
+		if i := strings.LastIndexByte(j.ID, '-'); i >= 0 {
+			if n, err := strconv.Atoi(j.ID[i+1:]); err == nil && n > m.seq {
+				m.seq = n
+			}
+		}
+		if j.State == JobQueued || j.State == JobRunning {
+			e := m.now().UTC()
+			j.State, j.Error, j.Ended = JobFailed, ErrInterrupted, &e
+			m.saveLocked(j)
+		}
+		m.byID[j.ID] = j
+		m.order = append(m.order, j.ID)
+	}
+	for len(m.order) > maxJobs {
+		m.dropLocked(m.order[0])
+		m.order = m.order[1:]
+	}
+}
+
+func copyResult(r map[string]any) map[string]any {
+	if r == nil {
+		return nil
+	}
+	c := make(map[string]any, len(r))
+	for k, v := range r {
+		c[k] = v
+	}
+	return c
 }

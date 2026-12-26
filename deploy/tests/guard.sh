@@ -21,7 +21,7 @@ passes() { # passes <script> [args]: gets past the guard (stops later, at the mi
 NOSITE=(--site "$T/none")
 refuses "$D/install.sh" "${NOSITE[@]}"
 refuses "$D/network.sh" "${NOSITE[@]}"
-for c in keys controller render init; do refuses "$D/pair.sh" "${NOSITE[@]}" "$c"; done
+for c in keys controller render init recipient import-key leave; do refuses "$D/pair.sh" "${NOSITE[@]}" "$c"; done
 passes "$D/pair.sh" "${NOSITE[@]}" status
 passes "$D/install.sh" "${NOSITE[@]}" --dry-run
 passes "$D/network.sh" "${NOSITE[@]}" --print

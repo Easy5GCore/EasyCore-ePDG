@@ -1,6 +1,7 @@
 package mgmt
 
 import (
+	"context"
 	"crypto/rand"
 	"crypto/sha256"
 	"crypto/subtle"
@@ -100,6 +101,8 @@ func newToken() (token, prefix string) {
 type storedOffer struct {
 	Offer  *ownerclaim.Offer `json:"offer"`
 	Secret []byte            `json:"secret"`
+	// Verifier is a preseed offer's verifier (the offer has no code and no secret).
+	Verifier []byte `json:"verifier,omitempty"`
 }
 
 func (s *Server) loadOffer() (*ownerclaim.Offer, error) {
@@ -114,12 +117,12 @@ func (s *Server) loadOffer() (*ownerclaim.Offer, error) {
 	if err := json.Unmarshal(b, &so); err != nil || so.Offer == nil {
 		return nil, nil
 	}
-	so.Offer.Secret = so.Secret
+	so.Offer.Secret, so.Offer.Verifier = so.Secret, so.Verifier
 	return Spec.Bind(so.Offer), nil
 }
 
 func (s *Server) saveOffer(o *ownerclaim.Offer) error {
-	b, _ := json.Marshal(storedOffer{Offer: o, Secret: o.Secret})
+	b, _ := json.Marshal(storedOffer{Offer: o, Secret: o.Secret, Verifier: o.Verifier})
 	return writeFile(s.cfg.offerFile(), b, 0o600)
 }
 
@@ -135,32 +138,49 @@ func (s *Server) certFingerprint() (string, error) {
 // ErrOwnedAlready: the node has an owner.
 var ErrOwnedAlready = errors.New("this node is owned already: release it first (POST /api/v1/owner/release as the owner, or `easycore-epdg-api owner-release` as root)")
 
+// CodeInfo is a made owner code: the pasteable code and what to check it against.
+type CodeInfo struct {
+	Code        string    `json:"code"`
+	Expires     time.Time `json:"expires"`
+	Address     string    `json:"address"`
+	Fingerprint string    `json:"fingerprint"`
+}
+
 // MakeCode makes the node's one open owner code (a new one replaces the old).
 func (s *Server) MakeCode() (code string, expires time.Time, err error) {
-	o, err := s.loadOwner()
+	ci, err := s.MakeCodeInfo()
 	if err != nil {
 		return "", time.Time{}, err
 	}
+	return ci.Code, ci.Expires, nil
+}
+
+// MakeCodeInfo is MakeCode with the node's address and certificate fingerprint (owner-code --json).
+func (s *Server) MakeCodeInfo() (CodeInfo, error) {
+	o, err := s.loadOwner()
+	if err != nil {
+		return CodeInfo{}, err
+	}
 	if o != nil {
-		return "", time.Time{}, ErrOwnedAlready
+		return CodeInfo{}, ErrOwnedAlready
 	}
 	ap, err := netip.ParseAddrPort(s.cfg.Listen)
 	if err != nil {
-		return "", time.Time{}, fmt.Errorf("the listen address %q is not an address and port: %w", s.cfg.Listen, err)
+		return CodeInfo{}, fmt.Errorf("the listen address %q is not an address and port: %w", s.cfg.Listen, err)
 	}
 	fp, err := s.certFingerprint()
 	if err != nil {
-		return "", time.Time{}, err
+		return CodeInfo{}, err
 	}
 	of, err := Spec.NewOffer(ap, fp, s.cfg.Now(), CodeTTL)
 	if err != nil {
-		return "", time.Time{}, err
+		return CodeInfo{}, err
 	}
 	if err := s.saveOffer(of); err != nil {
-		return "", time.Time{}, err
+		return CodeInfo{}, err
 	}
 	s.audit.Write(AuditEntry{Actor: "root", Action: "owner.code", Target: of.ID, Result: "ok"})
-	return of.Code(), of.Expires, nil
+	return CodeInfo{Code: of.Code(), Expires: of.Expires, Address: of.Address, Fingerprint: of.Fingerprint}, nil
 }
 
 func clientIP(r *http.Request) string {
@@ -239,6 +259,9 @@ func (s *Server) hello(w http.ResponseWriter, r *http.Request) {
 		s.protoErr(w, ownerclaim.ErrNoCode)
 		return
 	}
+	if !s.callerAllowed(w, r, of) {
+		return
+	}
 	self := s.nodeInfo(of)
 	rep, perr := of.AcceptHello(h, self, s.cfg.Now())
 	_ = s.saveOffer(of)
@@ -271,6 +294,9 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request) {
 	}
 	if of == nil {
 		s.protoErr(w, ownerclaim.ErrNoCode)
+		return
+	}
+	if !s.callerAllowed(w, r, of) {
 		return
 	}
 	now := s.cfg.Now()
@@ -308,6 +334,16 @@ func (s *Server) claim(w http.ResponseWriter, r *http.Request) {
 	s.audit.Write(AuditEntry{Actor: "EasyManager " + rec.ManagerName, Action: "owner.claim", Target: rec.InstanceID, Result: "ok", Remote: ip,
 		Detail: map[string]any{"token_prefix": prefix, "nodes": len(rec.Nodes)}})
 	s.json(w, 200, rep)
+}
+
+// callerAllowed refuses a claim from an address a preseed does not allow (an ordinary code has no such limit).
+func (s *Server) callerAllowed(w http.ResponseWriter, r *http.Request, of *ownerclaim.Offer) bool {
+	if of.CallerAllowed(clientIP(r)) {
+		return true
+	}
+	s.audit.Write(AuditEntry{Actor: "anonymous", Action: "owner.claim", Target: of.ID, Result: "denied", Remote: clientIP(r), Detail: map[string]any{"why": "caller not in the preseed's caller addresses"}})
+	s.problem(w, 403, "owner.caller", "the owner preseed does not allow a claim from this address")
+	return false
 }
 
 func (s *Server) nodeInfo(of *ownerclaim.Offer) ownerclaim.NodeInfo {
@@ -418,7 +454,12 @@ func (s *Server) postCode(w http.ResponseWriter, r *http.Request) {
 		s.problem(w, 403, "owner.local", "an owner code is made on the node itself: run `easycore-epdg-api owner-code` as root")
 		return
 	}
-	code, exp, err := s.MakeCode()
+	s.mintCode(w)
+}
+
+// mintCode answers a code request that came from the node itself (loopback, or the root socket).
+func (s *Server) mintCode(w http.ResponseWriter) {
+	ci, err := s.MakeCodeInfo()
 	if errors.Is(err, ErrOwnedAlready) {
 		s.problem(w, 409, "owner.owned", err.Error())
 		return
@@ -427,7 +468,7 @@ func (s *Server) postCode(w http.ResponseWriter, r *http.Request) {
 		s.fail(w, err)
 		return
 	}
-	s.json(w, 200, map[string]any{"code": code, "expires": exp})
+	s.json(w, 200, ci)
 }
 
 // putOwner takes EasyManager's record (name, version, URL, nodes, callers).
@@ -518,7 +559,11 @@ func (s *Server) ownerNodes(w http.ResponseWriter, r *http.Request) {
 		Name        string `json:"name"`
 		URL         string `json:"url"`
 		Fingerprint string `json:"fingerprint,omitempty"`
-		Self        bool   `json:"self"`
+		// FingerprintSource says how a node's fingerprint is known: "own" (this node's certificate) or "probe"
+		// (the peer's, read by a TLS handshake with its management address; EasyManager compares it with its pin).
+		FingerprintSource string `json:"fingerprint_source,omitempty"`
+		FingerprintError  string `json:"fingerprint_error,omitempty"`
+		Self              bool   `json:"self"`
 	}
 	port := "8443"
 	if _, p, err := net.SplitHostPort(s.cfg.Listen); err == nil {
@@ -527,16 +572,45 @@ func (s *Server) ownerNodes(w http.ResponseWriter, r *http.Request) {
 	self := site["NODE_ID"]
 	nodes := []node{}
 	if self != "" {
-		me := node{Letter: self, Name: site["NODE_NAME"], URL: "https://" + net.JoinHostPort(site["MGMT_IP"], port), Fingerprint: fp, Self: true}
+		me := node{Letter: self, Name: site["NODE_NAME"], URL: "https://" + net.JoinHostPort(site["MGMT_IP"], port), Fingerprint: fp, FingerprintSource: "own", Self: true}
 		peer := node{Letter: map[string]string{"a": "b", "b": "a"}[self], Name: site["PEER_NODE_NAME"], URL: "https://" + net.JoinHostPort(site["PEER_MGMT_IP"], port)}
+		if site["PEER_MGMT_IP"] != "" {
+			pfp, perr := s.peerFingerprint(r.Context(), net.JoinHostPort(site["PEER_MGMT_IP"], port))
+			if perr != nil {
+				peer.FingerprintError = perr.Error()
+			} else {
+				peer.Fingerprint, peer.FingerprintSource = pfp, "probe"
+			}
+		}
 		nodes = append(nodes, me, peer)
 		if me.Letter > peer.Letter {
 			nodes[0], nodes[1] = peer, me
 		}
 	} else {
-		nodes = append(nodes, node{Letter: "a", Name: site["NODE_NAME"], URL: "https://" + s.cfg.Listen, Fingerprint: fp, Self: true})
+		nodes = append(nodes, node{Letter: "a", Name: site["NODE_NAME"], URL: "https://" + s.cfg.Listen, Fingerprint: fp, FingerprintSource: "own", Self: true})
 	}
 	s.json(w, 200, map[string]any{"nodes": nodes})
+}
+
+// peerFingerprint is the SHA-256 fingerprint of the certificate the peer's API presents at addr (a TLS handshake
+// only: nothing is sent). It is not authenticated by itself: EasyManager compares it with the pin it holds.
+func (s *Server) peerFingerprint(ctx context.Context, addr string) (string, error) {
+	if s.probe != nil {
+		return s.probe(ctx, addr)
+	}
+	d := tls.Dialer{NetDialer: &net.Dialer{Timeout: 3 * time.Second}, Config: &tls.Config{InsecureSkipVerify: true, MinVersion: tls.VersionTLS12}} //nolint:gosec // only the leaf's fingerprint is read
+	cctx, cancel := context.WithTimeout(ctx, 4*time.Second)
+	defer cancel()
+	c, err := d.DialContext(cctx, "tcp", addr)
+	if err != nil {
+		return "", fmt.Errorf("the peer's API does not answer: %w", err)
+	}
+	defer c.Close()
+	cs := c.(*tls.Conn).ConnectionState()
+	if len(cs.PeerCertificates) == 0 {
+		return "", errors.New("the peer presented no certificate")
+	}
+	return ownerclaim.Fingerprint(cs.PeerCertificates[0].Raw), nil
 }
 
 // ---- rate limits (in memory)

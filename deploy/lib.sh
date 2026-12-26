@@ -13,7 +13,8 @@ say() { echo "== $*"; }
 # EasyManager's API runs them with EASYCORE_MANAGED_BY=easymanager. Read-only runs (--dry-run, --print, status) and
 # backup.sh are never blocked. This is a guard against mistakes, not a security boundary: root can always
 # release the owner (--release-owner, or easycore-epdg-api owner-release).
-OWNER_FILE=${OWNER_FILE:-/etc/easycore-epdg/owner.json}
+EASYCORE_ETC=${EASYCORE_ETC:-/etc/easycore-epdg}
+OWNER_FILE=${OWNER_FILE:-$EASYCORE_ETC/owner.json}
 RELEASE_OWNER=${RELEASE_OWNER:-0}
 owner_field() { sed -n "s/.*\"$1\": *\"\([^\"]*\)\".*/\1/p" "$OWNER_FILE" | head -n 1; }
 owner_guard() {
@@ -27,6 +28,22 @@ owner_guard() {
 		return 0
 	fi
 	die "Managed by EasyManager $(owner_field manager_name) ($(owner_field manager_url)). Make this change there, or run with --release-owner as root to take the ePDG back."
+}
+
+# --- claim at birth: the owner preseed. EasyManager makes the node's seed (cloud-init) with a verifier of a secret it keeps
+# (the secret itself is never on the node). install.sh --owner-preseed FILE puts the verifier where the API reads it on its
+# first start (root, 0600), and the API turns it into the node's offer and shreds it. See deploy/README.md "Management API".
+owner_preseed_install() { # owner_preseed_install FILE
+	local src=$1 dst=$EASYCORE_ETC/owner-preseed.json
+	[ -f "$src" ] || die "--owner-preseed: no such file $src"
+	[ ! -e "$OWNER_FILE" ] || die "--owner-preseed: this node is owned already ($OWNER_FILE): release it first"
+	if ! grep -q '"product": *"easycore-epdg"' "$src" || ! grep -q '"verifier"' "$src"; then die "--owner-preseed: $src is not an easycore-epdg owner preseed"; fi
+	if [ "${DRY:-0}" = 1 ]; then echo "would install the owner preseed $src as $dst (root, 0600) and remove $src"; return 0; fi
+	install -d -m 0700 "$EASYCORE_ETC"
+	install -m 0600 -o root -g root "$src" "$dst"
+	# the seed's own copy: overwritten and removed (the API shreds the installed one and cloud-init's copies when it takes it)
+	shred -u "$src" 2>/dev/null || rm -f "$src"
+	echo "owner preseed installed ($dst): the management API takes it on its first start, and EasyManager claims the node"
 }
 
 # --- the site file: KEY=VALUE lines, only the known keys (it is read, never executed)

@@ -9,6 +9,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"path/filepath"
 	"sync"
 	"time"
 
@@ -27,6 +28,10 @@ type Server struct {
 	rl      map[string]bucket
 	netMu   sync.Mutex
 	pend    *pendingNet
+	// probe replaces the TLS handshake with the peer (tests).
+	probe func(ctx context.Context, addr string) (string, error)
+	// reseed asks the HA controller for a re-seed (tests replace it).
+	reseed func(ctx context.Context) (string, error)
 }
 
 // New makes a server. run nil runs commands on the host.
@@ -40,7 +45,7 @@ func New(cfg Config, run Runner, log *slog.Logger) *Server {
 	}
 	a := NewAudit(cfg.AuditLog, cfg.Now)
 	s := &Server{cfg: cfg, run: run, audit: a, log: log, rl: map[string]bucket{}}
-	s.jobs = NewJobs(cfg.Now, a)
+	s.jobs = NewJobs(cfg.Now, a, filepath.Join(cfg.State, "jobs"))
 	return s
 }
 
@@ -80,10 +85,20 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/v1/settings/revert", own(s.revertNetwork))
 	m.HandleFunc("GET /api/v1/services", own(s.services))
 	m.HandleFunc("POST /api/v1/services/{name}/restart", own(s.restartService))
+	m.HandleFunc("POST /api/v1/services/{name}/{action}", own(s.unitAction))
 	m.HandleFunc("GET /api/v1/logs", own(s.logs))
 	m.HandleFunc("POST /api/v1/backups/full", own(s.backup))
 	m.HandleFunc("POST /api/v1/restore", own(s.restore))
 	m.HandleFunc("GET /api/v1/ha", own(s.haGet))
+	m.HandleFunc("GET /api/v1/ha/pair/recipient", own(s.haRecipient))
+	m.HandleFunc("POST /api/v1/ha/pair/keys", own(s.haPairKeys))
+	m.HandleFunc("POST /api/v1/ha/pair/key", own(s.haPairKey))
+	m.HandleFunc("POST /api/v1/ha/init", own(s.haInit))
+	m.HandleFunc("POST /api/v1/ha/controller", own(s.haController))
+	m.HandleFunc("POST /api/v1/ha/rekey", own(s.haRekey))
+	m.HandleFunc("POST /api/v1/ha/leave", own(s.haLeave))
+	m.HandleFunc("POST /api/v1/ha/reseed", own(s.haReseed))
+	m.HandleFunc("GET /api/v1/ha/switchover-key", own(s.haSwitchoverKey))
 	m.HandleFunc("POST /api/v1/ha/switchover", own(s.haSwitchover))
 	m.HandleFunc("POST /api/v1/ha/maintenance", own(s.haMaintenance))
 	m.HandleFunc("POST /api/v1/upgrade", own(s.upgrade))
@@ -113,6 +128,8 @@ func (s *Server) Serve(ctx context.Context) error {
 	srv := &http.Server{Addr: s.cfg.Listen, Handler: s.Handler(), ReadHeaderTimeout: 10 * time.Second, IdleTimeout: 2 * time.Minute,
 		TLSConfig: &tls.Config{Certificates: []tls.Certificate{cert}, MinVersion: tls.VersionTLS12}}
 	s.resumePending()
+	s.takePreseed()
+	go s.serveLocal(ctx)
 	go s.runRole(ctx)
 	go func() {
 		<-ctx.Done()

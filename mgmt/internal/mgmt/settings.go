@@ -37,8 +37,8 @@ type Field struct {
 
 // Fields is the whole site-file model, in the file's order. site.env.example is the reference.
 var Fields = []Field{
-	{Key: "EPDG_IP", Group: "service", Kind: "ipv4", Label: "ePDG Service Address", Help: "IKE (SWu), S2b GTP-C and GTP-U, the SWm client and the read-only API (TCP 8080). On a pair, the floating address.", Required: true},
-	{Key: "AAA_IP", Group: "service", Kind: "ipv4", Label: "AAA Service Address", Help: "Diameter on TCP 3868: SWm from the ePDG, SWx with the HSS, S6b from the PGW.", Required: true},
+	{Key: "EPDG_IP", Group: "service", Kind: "ipv4", Label: "ePDG Service Address", Help: "IKE (SWu), S2b GTP-C and GTP-U, the SWm client and the read-only API (TCP 8080). On a pair, the floating address.", Required: true, Network: true},
+	{Key: "AAA_IP", Group: "service", Kind: "ipv4", Label: "AAA Service Address", Help: "Diameter on TCP 3868: SWm from the ePDG, SWx with the HSS, S6b from the PGW.", Required: true, Network: true},
 	{Key: "PGW_GTPC_IP", Group: "service", Kind: "ipv4", Label: "Core SMF/PGW-C GTP-C Address", Help: "The S2b peer.", Required: true},
 	{Key: "MCC", Group: "plmn", Kind: "plmn", Label: "MCC", Help: "Home PLMN, 3 digits.", Required: true},
 	{Key: "MNC", Group: "plmn", Kind: "plmn", Label: "MNC", Help: "Home PLMN, 2 or 3 digits.", Required: true},
@@ -682,7 +682,14 @@ func (s *Server) revert(why string) bool {
 		if err := s.step(ctx, jc, "network.sh", s.kitCmd("network.sh", p.HA)); err != nil {
 			return err
 		}
-		return s.step(ctx, jc, "install.sh", s.kitCmd("install.sh", p.HA))
+		if err := s.step(ctx, jc, "install.sh", s.kitCmd("install.sh", p.HA)); err != nil {
+			return err
+		}
+		if p.HA {
+			// ha0 and the controller's files come from the site file too: put them back with the rest
+			return s.step(ctx, jc, "pair.sh render: ha0 and the controller's files", s.kitCmd("pair.sh", false, "render"))
+		}
+		return nil
 	})
 	return true
 }

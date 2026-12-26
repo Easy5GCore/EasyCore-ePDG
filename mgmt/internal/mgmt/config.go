@@ -27,6 +27,15 @@ type Config struct {
 	AuditLog string // /var/log/easycore-epdg/api-audit.jsonl
 	// ConfirmWindow is how long a network change waits for a confirm.
 	ConfirmWindow time.Duration
+	// LocalSock is the root-only unix socket that makes owner codes (default /run/easycore-epdg-api/local.sock).
+	LocalSock string
+	// Preseed is the owner preseed the manager put in the node's seed (default <Etc>/owner-preseed.json), and
+	// PreseedExtra the copies of it to shred with it (cloud-init's user data).
+	Preseed      string
+	PreseedExtra []string
+	// HAControl is the controller's control socket (default /run/epdg/ha/control.sock), HAPairKey its pair key.
+	HAControl string
+	HAPairKey string
 	// AdminBase is the ePDG admin API's base URL (tests set it); empty: http://EPDG_IP:<api.listen_port>.
 	AdminBase string
 	Now       func() time.Time
@@ -44,6 +53,13 @@ func (c Config) Defaults() Config {
 	d(&c.Prefix, "/opt/epdg")
 	d(&c.Site, "/etc/epdg/site.env")
 	d(&c.AuditLog, "/var/log/easycore-epdg/api-audit.jsonl")
+	d(&c.LocalSock, "/run/easycore-epdg-api/local.sock")
+	d(&c.Preseed, filepath.Join(c.Etc, "owner-preseed.json"))
+	d(&c.HAControl, "/run/epdg/ha/control.sock")
+	d(&c.HAPairKey, "/etc/epdg/ha/pair.key")
+	if c.PreseedExtra == nil {
+		c.PreseedExtra = []string{"/var/lib/cloud/instance/user-data.txt*", "/var/lib/cloud/instances/*/user-data.txt*"}
+	}
 	if c.ConfirmWindow == 0 {
 		c.ConfirmWindow = 120 * time.Second
 	}

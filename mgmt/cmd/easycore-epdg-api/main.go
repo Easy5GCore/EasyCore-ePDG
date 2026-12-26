@@ -1,7 +1,7 @@
 // easycore-epdg-api is the ePDG kit's management API (see internal/mgmt).
 //
 //	easycore-epdg-api serve [-listen ADDR:PORT] [-kit DIR]   run the API (the systemd service)
-//	easycore-epdg-api owner-code                              make the one-use owner code (root, 1 h)
+//	easycore-epdg-api owner-code [-json]                      make the one-use owner code (root, 1 h); -json: code, expires, address, fingerprint
 //	easycore-epdg-api owner-show                              who owns this node
 //	easycore-epdg-api owner-release                           take the node back (root, audited)
 //	easycore-epdg-api fingerprint                             the API certificate's SHA-256 fingerprint
@@ -12,6 +12,8 @@ package main
 import (
 	"bufio"
 	"context"
+	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"log/slog"
@@ -19,6 +21,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 
 	"github.com/Easy5GCore/EasyCore-ePDG/mgmt/internal/mgmt"
 )
@@ -45,6 +48,8 @@ func main() {
 	fs.StringVar(&cfg.Kit, "kit", env("EPDG_KIT"), "the EasyCore-ePDG checkout")
 	fs.StringVar(&cfg.Etc, "etc", "", "state directory of the owner record (default /etc/easycore-epdg)")
 	fs.StringVar(&cfg.Site, "site", "", "the site file (default /etc/epdg/site.env)")
+	fs.StringVar(&cfg.LocalSock, "socket", "", "the root socket (default /run/easycore-epdg-api/local.sock)")
+	asJSON := fs.Bool("json", false, "owner-code: print the code, its expiry, the node's address and its certificate fingerprint as JSON")
 	_ = fs.Parse(os.Args[2:])
 	if cmd == "version" {
 		fmt.Println(mgmt.Version)
@@ -65,11 +70,16 @@ func main() {
 		if os.Geteuid() != 0 {
 			fatal("run as root")
 		}
-		code, exp, err := s.MakeCode()
+		ci, err := ownerCode(s, cfg)
 		if err != nil {
 			fatal(err.Error())
 		}
-		fmt.Printf("%s\n\nOne use, valid until %s. Give it to EasyManager (Cluster, Adopt and Own, ePDG).\n", code, exp.Local().Format("2006-01-02 15:04:05 MST"))
+		if *asJSON {
+			b, _ := json.Marshal(ci)
+			fmt.Println(string(b))
+			return
+		}
+		fmt.Printf("%s\n\nOne use, valid until %s. Give it to EasyManager (Cluster, Adopt and Own, ePDG).\n", ci.Code, ci.Expires.Local().Format("2006-01-02 15:04:05 MST"))
 	case "owner-show":
 		fmt.Println(s.OwnerSummary())
 	case "owner-release":
@@ -89,6 +99,22 @@ func main() {
 	default:
 		fatal("unknown command " + cmd)
 	}
+}
+
+// ownerCode asks the running API through the root socket (one writer of the offer), and makes the code itself when
+// the API is not running.
+func ownerCode(s *mgmt.Server, cfg mgmt.Config) (mgmt.CodeInfo, error) {
+	sock := cfg.LocalSock
+	if sock == "" {
+		sock = mgmt.Config{}.Defaults().LocalSock
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
+	defer cancel()
+	ci, err := mgmt.LocalOwnerCode(ctx, sock)
+	if err == nil || errors.Is(err, mgmt.ErrOwnedAlready) {
+		return ci, err
+	}
+	return s.MakeCodeInfo()
 }
 
 func fatal(m string) { fmt.Fprintln(os.Stderr, "easycore-epdg-api:", m); os.Exit(1) }

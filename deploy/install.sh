@@ -18,6 +18,9 @@
 #   --node a|b   with --restore: the node letter this host must be (default: its own, if it has one)
 #   --release-owner  as root: take this host back from EasyManager, which owns it once its management API is claimed
 #   --no-api     do not install the management API (deploy/api.sh); it is skipped when run by EasyManager
+#   --owner-preseed F  claim at birth: F is the owner preseed EasyManager made for this node (the verifier of a secret it keeps;
+#                the node never holds the secret). It is installed for the management API, which takes it on its first start,
+#                so EasyManager can claim the node with no code read out and no shell; F is shredded (see "Management API")
 #   --force      with --restore: accept a backup of the other node letter
 #
 # PREFIX (default /opt/epdg) and EPDG_PROJECT (default epdg) can be set in the environment.
@@ -30,7 +33,7 @@ D=$ROOT/deploy
 PREFIX=${PREFIX:-/opt/epdg}
 PROJECT=${EPDG_PROJECT:-epdg}
 SITE=/etc/epdg/site.env
-NOAPI=0 HA=0 REBUILD=0 DRY=0 RESTORE='' RPASS='' RIDENT='' FORCE=0 NODE_WANT=''
+NOAPI=0 HA=0 REBUILD=0 DRY=0 RESTORE='' RPASS='' RIDENT='' FORCE=0 NODE_WANT='' PRESEED=''
 while [ $# -gt 0 ]; do
 	case $1 in
 	--site) SITE=${2:?--site needs a file}; shift 2 ;;
@@ -38,6 +41,7 @@ while [ $# -gt 0 ]; do
 	--rebuild) REBUILD=1; shift ;;
 	--dry-run) DRY=1; shift ;;
 	--no-api) NOAPI=1; shift ;;
+	--owner-preseed) PRESEED=${2:?--owner-preseed needs the preseed file}; shift 2 ;;
 	--release-owner) RELEASE_OWNER=1; shift ;;
 	--restore) RESTORE=${2:?--restore needs a backup file}; shift 2 ;;
 	--passphrase-file) RPASS=${2:?--passphrase-file needs a file}; shift 2 ;;
@@ -52,6 +56,8 @@ done
 . "$D/lib.sh"
 [ "$DRY" = 1 ] || owner_guard
 [ "$(id -u)" = 0 ] || [ "$DRY" = 1 ] || die "run as root"
+
+[ -z "$PRESEED" ] || owner_preseed_install "$PRESEED"
 
 # --- a restore puts the backup's files back first (the site file included), then the install below runs
 if [ -n "$RESTORE" ]; then

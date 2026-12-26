@@ -27,7 +27,7 @@ func (s *Server) listJobs(w http.ResponseWriter, r *http.Request, _ *Owner) {
 func (s *Server) getJob(w http.ResponseWriter, r *http.Request, _ *Owner) {
 	j, ok := s.jobs.Get(r.PathValue("id"))
 	if !ok {
-		s.problem(w, 404, "job.none", "no such job (jobs are kept in memory: the last 100 since the API started)")
+		s.problem(w, 404, "job.none", "no such job (the last 100 are kept)")
 		return
 	}
 	s.json(w, 200, j)
@@ -399,6 +399,8 @@ func (s *Server) haGet(w http.ResponseWriter, r *http.Request, _ *Owner) {
 		"paired": ok, "node": site["NODE_ID"], "status": st,
 		"check": map[string]any{"ok": cerr == nil, "output": tail(chk, 40)},
 		"link":  strings.TrimSpace(link), "pair_status": ps,
+		// the public key of this node's WireGuard key (public by nature), and whether a pair key and a new one wait here
+		"wg_public_key": s.wgPublic(), "pair_key_present": s.fileExists("pair.key") || s.fileExists("pair.key.pending"), "pending_pair_key": s.fileExists("pair.key.pending"),
 	})
 }
 

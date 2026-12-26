@@ -140,10 +140,9 @@ ePDG: every script ends by printing the next step.
 
 In order. Node A first, then node B; "both" means the step runs on each node.
 
-These steps run on the nodes as root: the management API has no pairing call yet, so the first install and the
-pairing are the one part of an EasyCore deployment that still needs a shell on the host (see EasyManager's
-[deployment workflows](https://github.com/Easy5GCore/EasyManager/blob/main/docs/guides/deployment-workflows.md)). From
-then on, everything goes through the [Management API](#management-api).
+These steps are the kit's own scripts, and the management API runs every one of them (see
+[Pairing by API](#pairing-by-api)): a pair can be set up, kept and dissolved with no shell on either node. The order is
+the same either way.
 
 1. **Both: the site file.** Copy `site.env.example` to `/etc/epdg/site.env` and fill in the stack keys (identical on both
    nodes) and the per-node keys. For the other node's WireGuard public key (`PEER_WG_PUBLIC_KEY`) come back after step 4.
@@ -156,9 +155,12 @@ then on, everything goes through the [Management API](#management-api).
    # on node A (as root; the key travels over ssh and is never shown)
    cat /etc/epdg/ha/pair.key.pending | ssh root@NODE_B "/path/to/EasyCore-ePDG/deploy/pair.sh keys --pair-key-file -"
    ```
-   Then run `pair.sh keys` on node B (it makes its own WireGuard key and prints its public key). Each node's
-   public key goes into the other node's site file as `PEER_WG_PUBLIC_KEY`. A WireGuard key is never shared, and the
-   public keys are not secret.
+   Without ssh between the nodes, the key moves age-encrypted: on node B `pair.sh recipient` prints a one-use age public
+   key (and keeps the identity, 0600, for an hour); on node A `pair.sh export-key --recipient AGE1...` prints the pair
+   key encrypted to it; on node B `pair.sh import-key < that text` decrypts it (and removes the identity) and takes it as
+   the pair key. Whoever carries the text learns nothing. Then run `pair.sh keys` on node B (it makes its own WireGuard
+   key and prints its public key). Each node's public key goes into the other node's site file as `PEER_WG_PUBLIC_KEY`. A
+   WireGuard key is never shared, and the public keys are not secret.
 5. **Both: the controller.** `sudo deploy/pair.sh controller` builds `easycore-ha` at the tag and commit named in
    `deploy/pair.pin` (v0.4.0), inside a `golang` container with host networking (Docker runs without iptables rules
    here), and installs the binary to `/usr/local/bin` and the units to `/etc/systemd/system`. The build refuses a tag that
@@ -179,6 +181,31 @@ then on, everything goes through the [Management API](#management-api).
 
 Allow UDP `WG_PORT` between the transit addresses, and the controller's ports on the pair link
 (`packaging/epdg/README.md` in EasyCore-HA lists them). `--dry-run` works on every `pair.sh` command.
+
+### Pairing by API
+
+Every step above has a call on the [management API](#management-api), run by the same scripts. EasyManager's
+`POST /api/v1/cluster/pairs/epdg/bootstrap` follows this order for two nodes it owns as single ePDGs; by hand:
+
+| Step | Call (owner token) |
+| --- | --- |
+| 1, 7 the site file | `PUT /api/v1/settings` (NODE_ID, NODE_LOOPBACK, LINK_IP, UPSTREAM_RID, WG_PORT, PEER_*), `PEER_WG_PUBLIC_KEY` when both nodes have their keys |
+| 2, 3, 6 host network, stack, `render` | `POST /api/v1/settings/apply`, then `/settings/confirm`. A single node's own unit (`easycore-epdg.service`) is stopped and disabled first: `POST /services/easycore-epdg.service/stop` and `/disable` |
+| 4 the pair key | node B: `GET /api/v1/ha/pair/recipient` (`pair.sh recipient`); node A: `POST /api/v1/ha/pair/keys {"recipient": "age1..."}` (`pair.sh keys`, then `export-key`) returns `bundle` and A's `wg_public_key`; node B: `POST /api/v1/ha/pair/key {"bundle": "..."}` (`pair.sh import-key`). `wg_public_key` is also in `GET /api/v1/ha` |
+| 5 the controller | `POST /api/v1/ha/controller {"rebuild": false}` (job: `pair.sh controller`) |
+| 7 the identity | `POST /api/v1/ha/init {"force": false}` (job: `pair.sh init`) |
+| 8 check | `GET /api/v1/ha` (`check.ok`) |
+| 9 start | `POST /api/v1/services/easycore-ha.service/enable` and `/start` (or `enable` with `{"now": true}`), node A first |
+
+Later: `POST /api/v1/ha/reseed` asks the controller for the standby's re-seed. **Rekey**: on one node
+`POST /ha/pair/keys {"recipient", "rotate": true}` makes a new pending pair key (`pair.sh keys --rotate`) and returns it
+encrypted; on the other `POST /ha/pair/key {"bundle", "rotate": true}` takes it as pending; then on each node, standby
+first, `POST /ha/rekey {"restart": true}` (job: `pair.sh init --force`, then restart `easycore-ha`). The switchover key
+changes with the pair key: read it again (`GET /ha/switchover-key`) and give it to the core. **Leave**:
+`POST /ha/leave {"acknowledge": true}` dissolves the pair on this node (`pair.sh leave`: stops and disables the controller
+and the stack's units, takes `ha0` down, keeps the identity under `/etc/epdg/ha.left-TIME`), clears the pair keys from the
+site file, and runs `network.sh` and `install.sh` as a single host. It is refused (409 `ha.peer_heard`) while the peer's
+controller is heard, because both nodes would announce the same /32: stop the peer's `easycore-ha` first.
 
 The installed files and what they are:
 
@@ -218,7 +245,9 @@ sudo deploy/install.sh [--ha] --restore /root/epdg-a.age --passphrase-file /root
 `backup.sh` writes one age-encrypted tar (0600; `age` comes from apt, installed like Docker). It holds the site file,
 `/opt/epdg/certs`, the rendered configs (`/opt/epdg/epdg`, `/opt/epdg/aaa`, the compose files and the `.base` copies),
 `/etc/epdg/ha` (the HA configuration, the pair key and the WireGuard key), `/etc/epdg/node.yaml`, the networkd copy of
-the WireGuard key, and a `manifest.json` with the kit commit, the image tags, the AAA pin, the controller tag, the
+the WireGuard key, the management API's own files in `/etc/easycore-epdg` (`owner.json` with the hash of the owner token,
+`api.env`, the API's TLS key and certificate: a restored node keeps its owner and its pin, so EasyManager still reaches it
+with the token it holds; an open owner code or preseed is never saved), and a `manifest.json` with the kit commit, the image tags, the AAA pin, the controller tag, the
 host name, the node letter, the time, and the sha256, mode and owner of every file. It holds private keys: keep it
 off the host. Encrypt with a passphrase file (first line) or to one or more age public keys (`--recipient`); decrypt
 with `--passphrase-file` or `--identity KEYFILE`. There is no unencrypted backup.
@@ -230,7 +259,7 @@ with `--passphrase-file` or `--identity KEYFILE`. There is no unencrypted backup
    `node.yaml`, else its site file; a fresh host has none and takes the backup's;
 3. puts the files back under the hand-edit rule: a file you edited since the last install is kept and the backup's
    version is written as `<file>.new`; the `.base` copies come back with their files, so edits made on the old
-   host stay edits. A key or certificate already on the host is never replaced (the backup's is `<file>.new`);
+   host stay edits. A key, a certificate or the owner record already on the host is never replaced (the backup's is `<file>.new`);
 4. runs the normal install (builds the images at the current checkout, so the image tags can differ from the backup's),
    and for a pair node prints the next steps. A backup of a pair node restores as `--ha` and starts nothing.
 
@@ -285,19 +314,30 @@ owner record is copied between the nodes: a claim on one node never depends on t
 when both are; with one it is "Partly Owned". A single ePDG is claimed as node `a` (EasyManager reads it "Partly
 Owned" today, a known gap).
 
-The code is made on the node only, by design: as root (`easycore-epdg-api owner-code`) or with
-`POST /api/v1/owner/code` from the node itself (any other caller gets `403 owner.local`). Where the hypervisor's guest
-agent runs, its API can run the command without SSH.
+The code is made on the node only, by design: as root (`easycore-epdg-api owner-code`, or `owner-code -json` for
+`{"code", "expires", "address", "fingerprint"}`), which asks the running API through its **root socket**
+(`/run/easycore-epdg-api/local.sock`, 0600 in a 0700 directory, only the owner-code and health routes; the CLI makes the
+code itself when the API is not running), or with `POST /api/v1/owner/code` from the node itself (any other caller gets
+`403 owner.local`). Where the hypervisor's guest agent runs, its API runs `easycore-epdg-api owner-code -json` as root
+without SSH.
+
+**Claim at birth.** A node EasyManager creates needs no code read out: `install.sh --owner-preseed FILE` puts the owner
+preseed EasyManager made for it (`/etc/easycore-epdg/owner-preseed.json`, root, 0600) where the API reads it, and shreds
+FILE. The preseed holds only a verifier of a secret EasyManager keeps (the node never holds the secret), the manager's
+name and URL, the addresses the claim must come from (the API refuses others, 403 `owner.caller`) and an expiry (2 hours
+at most). On its first start the API turns it into the node's offer, bound to the certificate it has just made, and
+shreds the preseed and cloud-init's copies of the user data (`/var/lib/cloud/instance/user-data.txt*`). EasyManager claims
+with the secret and learns the node's pin from the authenticated hello reply (EasyCore-HA `ownerclaim`, preseed mode).
 
 The owner record is `/etc/easycore-epdg/owner.json` (root, 0600): the manager's name and URL, its certificate
 fingerprint, its node list, and the SHA-256 of the owner token. The token is never stored on the node.
 
-**While an owner exists** the scripts that change the host (`install.sh`, `network.sh`, `pair.sh keys|controller|render|init`,
+**While an owner exists** the scripts that change the host (`install.sh`, `network.sh`, `pair.sh keys|controller|render|init|recipient|import-key|leave`,
 and so `install.sh --restore`) refuse with "Managed by EasyManager <name> (<url>). Make this change there, or run with
 `--release-owner` as root to take the ePDG back." Read-only runs (`--dry-run`, `--print`, `pair.sh status`) and
 `backup.sh` are never blocked. The API runs the scripts with `EASYCORE_MANAGED_BY=easymanager`, which the guard accepts.
 This is a guard against mistakes, not a security boundary: root can always release the owner, with `--release-owner`
-or `easycore-epdg-api owner-release` (audited to syslog and the API's audit log). Run `deploy/tests/guard.sh` to test it.
+or `easycore-epdg-api owner-release` (audited to syslog and the API's audit log). Run `deploy/tests/guard.sh` to test it. The other shell tests: `preseed.sh` (`--owner-preseed`), `pair_keys.sh` (the pair key transport; needs root, age, openssl, jq) and `backup_owner.sh` (a restore keeps the owner; throw-away containers only).
 
 **What the API does** (every call needs the owner token; every write is audited to `/var/log/easycore-epdg/api-audit.jsonl`
 and syslog, runs one at a time as a job, and `GET /api/v1/jobs/{id}` has its log tail):
@@ -310,12 +350,17 @@ and syslog, runs one at a time as a job, and `GET /api/v1/jobs/{id}` has its log
 | `GET`, `PUT /api/v1/settings/epdg` and `/settings/aaa` | Every key of the ePDG's own configuration (`epdg.yaml`) and of the AAA's (`aaa.config`) as a typed model: the effective value, the kit's default, an overridden flag, help, ranges. `PUT` validates (the ePDG's own rules) and writes only the changes, as overrides in `/etc/epdg/epdg.overrides.yaml` and `/etc/epdg/aaa.overrides.config`. `install.sh` merges them into the rendered files on every render (`easycore-epdg-api merge-overrides`), so an upgrade or a re-render never loses a setting; `backup.sh` saves them. Apply with `POST /settings/apply` and `"restart": ["epdg","aaa"]`: on a pair the active node's unit restarts, the standby only gets the files. Applying restarts the ePDG: connected Wi-Fi Calling phones reconnect |
 | `GET /api/v1/epdg/{health,status,clients,clients/IMSI,clients/IMSI/diag,sessions,sessions/IMSI,stats,stats/bpf,stats/gtpu,stats/ipsec,metrics}` | The ePDG's read-only admin API, forwarded (GET only, strict path allowlist, IMSI is 5 to 15 digits). 503 on the standby or when the stack is down |
 | `GET /api/v1/services`, `POST /services/{name}/restart`, `GET /logs` | The kit's systemd units and compose containers; restart only those; journald and container logs |
+| `POST /api/v1/services/{name}/start`, `stop`, `enable`, `disable` | The kit's units only (job); `enable` and `disable` take `{"now": true}`; the API never stops or disables itself |
 | `POST /api/v1/backups/full` | Runs `backup.sh` with a passphrase from the request and streams the age file |
 | `POST /api/v1/restore` | Upload and passphrase, run as a job through `install.sh --restore` |
-| `GET /api/v1/ha`, `POST /ha/switchover`, `POST /ha/maintenance` | `easycore-ha` status and `check`, the pair link; a switchover from the active node (the packet core keeps its own switchover key and path, so Make Active also works from every core diagram); maintenance on or off |
+| `GET /api/v1/ha`, `POST /ha/switchover`, `POST /ha/maintenance` | `easycore-ha` status and `check`, the pair link, this node's `wg_public_key`, whether a pair key and a new one (`pending_pair_key`) wait here; a switchover from the active node (the packet core keeps its own switchover key and path, so Make Active also works from every core diagram); maintenance on or off |
+| `GET /api/v1/ha/pair/recipient`, `POST /ha/pair/keys`, `POST /ha/pair/key` | The pair key between the nodes, age-encrypted to a one-use recipient (see [Pairing by API](#pairing-by-api)) |
+| `POST /api/v1/ha/init`, `/ha/controller`, `/ha/rekey`, `/ha/leave` | `pair.sh init`, `controller`, `init --force` with the pending key (and a controller restart), and `leave`, as jobs |
+| `POST /api/v1/ha/reseed` | The controller's re-seed of the standby, on its control socket |
+| `GET /api/v1/ha/switchover-key` | The key the packet core signs Make Active with, `{key, key_id}`: HMAC of the pair key, so it opens the signed switchover and nothing else. A secret: owner only, audited with its `key_id`, never logged, never cached. EasyManager gives it to the core (`PUT /ha/cluster/epdg/switchover-key`) |
 | `POST /api/v1/upgrade` | `ref` + `expected_commit` fetched from github.com/Easy5GCore/EasyCore-ePDG, or an uploaded git bundle with its sha256; then the documented upgrade (`install.sh`, `pair.sh controller`, `pair.sh render`) as a job. A pair is upgraded active first, then Make Active, then the other node, which EasyManager orchestrates |
 | `GET /api/v1/certs`, `POST /certs/regenerate` | The ePDG and AAA certificates and their expiry; new ones through `gen-certs.sh` |
-| `GET`, `PUT`, `POST /api/v1/owner...` | The owner record, rotate the token, release |
+| `GET`, `PUT`, `POST /api/v1/owner...` | The owner record, rotate the token, release. `GET /owner/nodes` lists both nodes with their API certificate fingerprints; the peer's is read by a TLS handshake with its management address (`fingerprint_source: probe`; EasyManager compares it with the pin it holds) |
 
 A standalone node (no `NODE_ID`: one ePDG, no pair, no failover, still L3 and owned by EasyManager as node `a`) has no
 `easycore-ha`, so the API answers the public role document the packet core reads for its cluster view
@@ -323,7 +368,12 @@ A standalone node (no `NODE_ID`: one ePDG, no pair, no failover, still L3 and ow
 it only while `NODE_ID` is empty and gives the port up within 10 s when the node gets a pair identity (`easycore-ha` then
 serves the role). Set the node's management address on the core with `PUT /ha/cluster/epdg` (one address).
 
-The API's own state: `/etc/easycore-epdg` (owner, certificate) and `/var/lib/easycore-epdg-api` (settings bases, the
+Jobs are kept on disk (`/var/lib/easycore-epdg-api/jobs`, 0600, the last 100): they survive a restart of the API. A job that
+was running when the API stopped is shown `failed` with the reason, because nothing resumes it; check the node and run it
+again. `EPDG_IP` and `AAA_IP` are network settings: changing them arms the 120 s confirm like the transit keys, and a
+revert on a pair node renders `ha0` and the controller's files again.
+
+The API's own state: `/etc/easycore-epdg` (owner, certificate) and `/var/lib/easycore-epdg-api` (settings bases, jobs, the
 pending network revert). Documentation addresses only: `192.0.2.0/24`, `198.51.100.0/24`, `203.0.113.0/24`.
 
 ## Notes

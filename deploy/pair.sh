@@ -4,15 +4,29 @@
 #
 #   sudo deploy/pair.sh [--site FILE] [--dry-run] [--print] [--out DIR] [--dist DIR] COMMAND [options]
 #
-#   keys [--pair-key-file F|-]  make the pair key and this node's WireGuard key, once (0600, never printed).
+#   keys [--rotate] [--pair-key-file F|-]  make the pair key and this node's WireGuard key, once (0600, never printed).
 #                               On the second node, give it the first node's pair key with --pair-key-file
 #                               (a file, or - for standard input); the pair key is the same on both nodes.
 #                               Prints this node's WireGuard PUBLIC key: the other node needs it (PEER_WG_PUBLIC_KEY).
+#                               --rotate: a NEW pair key, kept as the pending key until `init --force` makes it the
+#                               pair key (the rekey: do it on both nodes, then restart easycore-ha, standby first)
+#   recipient                   make a one-use age identity (/etc/epdg/ha/pair-recipient.key, 0600, valid 1 hour) and
+#                               print its public key as "recipient: age1...": the other node encrypts the pair key to it
+#   export-key --recipient R [--pending]  print the pair key (with --pending: the pending one) encrypted to the age
+#                               public key R, armoured, on standard output. Nothing else is printed there
+#   import-key [--rotate]       read what export-key printed from standard input, decrypt it with the identity
+#                               `recipient` made, and take it as this node's pair key (`keys --pair-key-file -`;
+#                               with --rotate as the pending key, `keys --rotate`); the identity is removed after
+#   leave                       dissolve the pair on this node: stop and disable easycore-ha and the stack's units,
+#                               take ha0 down, keep node.yaml, the pair key and the WireGuard key under
+#                               /etc/epdg/ha.left-TIME. Refuses while the peer is heard (it would announce the same
+#                               /32); with --dry-run it only checks that. The site file's pair keys are left to the
+#                               caller (the API clears them, then runs network.sh and install.sh as a single host)
 #   controller [--rebuild]      build easycore-ha from EasyCore-HA at the tag pinned in deploy/pair.pin, in a
 #                               golang container with host networking, then install the binary and the units
 #   render                      ha0 (systemd-networkd), /etc/epdg/ha/epdg.yaml, /etc/default/easycore-epdg and
 #                               /opt/epdg/compose.ha.yml, from the site file
-#   init [--force]              easycore-ha init: this node's identity and the pair key file
+#   init [--force]              easycore-ha init: this node's identity and the pair key file (a pending key replaces it)
 #   status                      what is installed and running, read-only
 #
 #   --site FILE  the host's settings (default /etc/epdg/site.env)
@@ -32,7 +46,7 @@ set -euo pipefail
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
 D=$ROOT/deploy
 SITE=/etc/epdg/site.env
-DRY=0 PRINT=0 OUT='' ADOPT=0 DIST='' CMD='' REBUILD=0 FORCE=0 PAIRKEY_SRC=''
+DRY=0 PRINT=0 OUT='' ADOPT=0 DIST='' CMD='' REBUILD=0 FORCE=0 PAIRKEY_SRC='' ROTATE=0 RECIPIENT='' PENDING_ONLY=0
 while [ $# -gt 0 ]; do
 	case $1 in
 	--site) SITE=${2:?--site needs a file}; shift 2 ;;
@@ -45,21 +59,25 @@ while [ $# -gt 0 ]; do
 	--rebuild) REBUILD=1; shift ;;
 	--force) FORCE=1; shift ;;
 	--pair-key-file) PAIRKEY_SRC=${2:?--pair-key-file needs a file or -}; shift 2 ;;
+	--rotate) ROTATE=1; shift ;;
+	--recipient) RECIPIENT=${2:?--recipient needs an age public key}; shift 2 ;;
+	--pending) PENDING_ONLY=1; shift ;;
 	-h | --help) sed -n '2,/^set -euo/{/^set -euo/d;/^# shellcheck/d;p}' "$0"; exit 0 ;;
-	keys | controller | render | init | status) [ -z "$CMD" ] || { echo "one command only" >&2; exit 2; }; CMD=$1; shift ;;
+	keys | controller | render | init | status | recipient | export-key | import-key | leave) [ -z "$CMD" ] || { echo "one command only" >&2; exit 2; }; CMD=$1; shift ;;
 	*) echo "unknown option: $1 (see --help)" >&2; exit 2 ;;
 	esac
 done
 [ -n "$CMD" ] || { sed -n '2,/^set -euo/{/^set -euo/d;/^# shellcheck/d;p}' "$0"; exit 2; }
 # shellcheck source=lib.sh
 . "$D/lib.sh"
-case $CMD in status) ;; *) [ "$DRY" = 1 ] || owner_guard ;; esac
+case $CMD in status | export-key) ;; *) [ "$DRY" = 1 ] || owner_guard ;; esac
 [ "$(id -u)" = 0 ] || [ "$DRY" = 1 ] || die "run as root"
 
-HAD=/etc/epdg/ha
-NODEYAML=/etc/epdg/node.yaml
-NETD=/etc/systemd/network
+HAD=${EPDG_HA_DIR:-/etc/epdg/ha}
+NODEYAML=${EPDG_NODE_YAML:-/etc/epdg/node.yaml}
+NETD=${EPDG_NETD:-/etc/systemd/network}
 PENDING=$HAD/pair.key.pending
+IDENT=$HAD/pair-recipient.key
 WGKEY=$HAD/wg.key
 NETKEY=$NETD/epdg-ha0.key
 STATE=/var/lib/easycore-epdg-kit
@@ -92,24 +110,41 @@ cmd_keys() {
 		[[ $k =~ ^[0-9a-fA-F]{64}$ ]] || die "the pair key must be 64 hex characters"
 		k=${k,,}
 	fi
-	for cur in "$HAD/pair.key" "$PENDING"; do
-		[ -e "$cur" ] || continue
-		[ -z "$k" ] || [ "$(tr -d '[:space:]' <"$cur" 2>/dev/null)" = "$k" ] || die "this node already has a different pair key ($cur): the pair key must be the same on both nodes"
-		echo "pair key: present ($cur)"
-		break
-	done
-	if [ ! -e "$HAD/pair.key" ] && [ ! -e "$PENDING" ]; then
+	if [ "$ROTATE" = 1 ]; then
+		# the rekey: a new pair key waits as the pending key; init --force makes it the pair key
+		[ -e "$HAD/pair.key" ] || die "this node has no pair key to replace: run 'pair.sh keys' without --rotate"
 		if [ "$DRY" = 1 ]; then
-			echo "pair key: would ${k:+take the one given}${k:-make a new one} ($PENDING, 0600)"
+			echo "pair key: would ${k:+take the new one given}${k:-make a new one} as the pending key ($PENDING, 0600); $HAD/pair.key stays until 'init --force'"
 		else
 			install -d -m 0755 "$HAD"
 			if [ -n "$k" ]; then
 				(umask 077; printf '%s\n' "$k" >"$PENDING")
-				echo "pair key: taken from the other node ($PENDING, 0600)"
+				echo "pair key: the new one is pending ($PENDING, 0600); run 'pair.sh init --force' to take it"
 			else
 				(umask 077; openssl rand -hex 32 >"$PENDING")
-				echo "pair key: made ($PENDING, 0600). Give it to the other node, not by mail or chat:"
-				echo "  sudo cat $PENDING | ssh OTHER_NODE sudo $D/pair.sh keys --pair-key-file -"
+				echo "pair key: a new one is pending ($PENDING, 0600); give it to the other node, then run 'pair.sh init --force' on both"
+			fi
+		fi
+	else
+		for cur in "$HAD/pair.key" "$PENDING"; do
+			[ -e "$cur" ] || continue
+			[ -z "$k" ] || [ "$(tr -d '[:space:]' <"$cur" 2>/dev/null)" = "$k" ] || die "this node already has a different pair key ($cur): the pair key must be the same on both nodes"
+			echo "pair key: present ($cur)"
+			break
+		done
+		if [ ! -e "$HAD/pair.key" ] && [ ! -e "$PENDING" ]; then
+			if [ "$DRY" = 1 ]; then
+				echo "pair key: would ${k:+take the one given}${k:-make a new one} ($PENDING, 0600)"
+			else
+				install -d -m 0755 "$HAD"
+				if [ -n "$k" ]; then
+					(umask 077; printf '%s\n' "$k" >"$PENDING")
+					echo "pair key: taken from the other node ($PENDING, 0600)"
+				else
+					(umask 077; openssl rand -hex 32 >"$PENDING")
+					echo "pair key: made ($PENDING, 0600). Give it to the other node, not by mail or chat:"
+					echo "  sudo $D/pair.sh export-key --recipient AGE_PUBLIC_KEY_OF_THE_OTHER_NODE   (the other node's 'pair.sh recipient' prints it)"
+				fi
 			fi
 		fi
 	fi
@@ -357,6 +392,86 @@ cmd_init() {
 	echo "  systemctl enable --now easycore-ha.service     (start node A first; it becomes active, B follows as standby)"
 }
 
+# ---------------------------------------------------------------- moving the pair key (age)
+# The pair key never travels in the clear: the node that needs it makes a one-use age identity (recipient), the node
+# that has it encrypts the key to that identity's public key (export-key), and the node that needs it decrypts it
+# (import-key). Whoever carries the armoured text between them (EasyManager) learns nothing.
+RECIPIENT_TTL=3600
+cmd_recipient() {
+	if [ "$DRY" = 1 ]; then echo "would make a one-use age identity ($IDENT, 0600, valid $((RECIPIENT_TTL / 60)) minutes) and print its public key"; return 0; fi
+	apt_need age:age
+	install -d -m 0755 "$HAD"
+	rm -f "$IDENT"
+	(umask 077; age-keygen -o "$IDENT" 2>/dev/null)
+	[ -s "$IDENT" ] || die "age-keygen made no identity"
+	# the public key is the identity's comment line; the private key is never printed
+	printf 'recipient: %s\n' "$(sed -n 's/^# public key: //p' "$IDENT" | head -n1)"
+}
+cmd_export_key() {
+	[[ $RECIPIENT =~ ^age1[a-z0-9]{50,}$ ]] || die "give --recipient with an age public key (age1...): the other node's 'pair.sh recipient' prints it"
+	local f=$HAD/pair.key
+	if [ "$PENDING_ONLY" = 1 ]; then f=$PENDING; elif [ ! -s "$f" ]; then f=$PENDING; fi
+	[ -s "$f" ] || die "this node has no pair key to give: run 'pair.sh keys' first"
+	[ "$DRY" = 0 ] || { echo "would give the pair key ($f) encrypted to $RECIPIENT" >&2; return 0; }
+	[ "$(id -u)" = 0 ] || die "run as root"
+	apt_need age:age >&2
+	age -a -r "$RECIPIENT" <"$f"
+}
+cmd_import_key() {
+	[ -s "$IDENT" ] || die "no one-use identity ($IDENT): run 'pair.sh recipient' first (it is removed after one import)"
+	local age_s now bundle k
+	age_s=$(stat -c %Y "$IDENT") now=$(date +%s)
+	[ $((now - age_s)) -le "$RECIPIENT_TTL" ] || { rm -f "$IDENT"; die "the one-use identity is older than $((RECIPIENT_TTL / 60)) minutes and was removed: run 'pair.sh recipient' again"; }
+	[ "$DRY" = 0 ] || { echo "would decrypt the pair key from standard input with $IDENT and take it as the pair key$([ "$ROTATE" = 0 ] || echo ' (the pending one)')"; return 0; }
+	apt_need age:age
+	bundle=$(head -c 8192)
+	k=$(printf '%s\n' "$bundle" | age -d -i "$IDENT" 2>/dev/null) || die "the bundle cannot be decrypted with this node's one-use identity (made for another node, or already used?)"
+	k=$(printf '%s' "$k" | tr -d '[:space:]')
+	[[ $k =~ ^[0-9a-fA-F]{64}$ ]] || die "the decrypted pair key is not 64 hex characters"
+	printf '%s\n' "$k" | PAIRKEY_SRC=- cmd_keys
+	rm -f "$IDENT"
+}
+
+# ---------------------------------------------------------------- leave
+peer_heard() { # 0 when the peer's controller was heard on the link in the last 30 seconds
+	command -v easycore-ha >/dev/null && command -v jq >/dev/null || return 1
+	local st seen
+	st=$(easycore-ha status -json 2>/dev/null) || return 1
+	seen=$(jq -r 'if (.peer.lost // true) then empty else (.peer.seen_link // .peer.seen_mgmt // empty) end' <<<"$st" 2>/dev/null) || return 1
+	[ -n "$seen" ] || return 1
+	[ $(($(date +%s) - $(date -d "$seen" +%s 2>/dev/null || echo 0))) -le 30 ]
+}
+cmd_leave() {
+	[ -e "$NODEYAML" ] || die "$NODEYAML does not exist: this node is not a pair node"
+	apt_need jq:jq >&2
+	if peer_heard; then
+		die "the peer's controller is heard: both nodes would announce the same /32. Stop the peer's easycore-ha first (POST /api/v1/services/easycore-ha.service/stop on it), then leave here"
+	fi
+	if [ "$DRY" = 1 ]; then
+		say "dry run: the peer is not heard. Would stop and disable easycore-ha.service, epdg-main.service, epdg-aaa.service and epdg-ha-active.target,"
+		echo "take ha0 down and remove its networkd files, and keep $NODEYAML and $HAD under /etc/epdg/ha.left-TIME."
+		return 0
+	fi
+	local ts left u
+	ts=$(date -u +%Y%m%d-%H%M%S) left=/etc/epdg/ha.left-$(date -u +%Y%m%d-%H%M%S)
+	for u in easycore-ha.service epdg-main.service epdg-aaa.service epdg-ha-active.target; do
+		systemctl disable --now "$u" 2>/dev/null || systemctl stop "$u" 2>/dev/null || true
+	done
+	install -d -m 0700 "$left"
+	cp -a "$NODEYAML" "$left/node.yaml"
+	rm -f "$NODEYAML"
+	if [ -d "$HAD" ]; then
+		cp -a "$HAD/." "$left/"
+		find "$HAD" -maxdepth 1 -type f \( -name 'pair.key*' -o -name 'wg.*' -o -name 'pair-recipient.key' \) -delete
+	fi
+	ip link show dev ha0 >/dev/null 2>&1 && ip link del dev ha0 2>/dev/null || true
+	rm -f "$NETD/05-epdg-ha0.netdev" "$NETD/05-epdg-ha0.network" "$NETD/epdg-ha0.key"
+	networkctl reload 2>/dev/null || true
+	logger -t easycore-epdg-kit -p authpriv.notice "pair dissolved on $(hostname -s) ($ts); identity kept in $left" 2>/dev/null || true
+	say "left the pair: the controller and the stack's units are stopped and disabled, ha0 is gone; the identity is kept in $left"
+	echo "Next: remove the pair keys from the site file, then deploy/network.sh and deploy/install.sh (without --ha): the node runs as a single ePDG."
+}
+
 # ---------------------------------------------------------------- status
 cmd_status() {
 	local f u
@@ -378,6 +493,10 @@ cmd_status() {
 
 case $CMD in
 keys) cmd_keys ;;
+recipient) cmd_recipient ;;
+export-key) cmd_export_key ;;
+import-key) cmd_import_key ;;
+leave) cmd_leave ;;
 controller) cmd_controller ;;
 render) cmd_render ;;
 init) cmd_init ;;

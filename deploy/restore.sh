@@ -24,6 +24,7 @@ restore_backup() {
 	while IFS=$'\t' read -r path sha; do
 		case $path in
 		/etc/epdg/* | /opt/epdg/* | /etc/default/easycore-epdg | /etc/systemd/network/epdg-ha0.key) ;;
+		"$EASYCORE_ETC"/owner.json | "$EASYCORE_ETC"/api.env | "$EASYCORE_ETC"/tls/*) ;;
 		*) [ "$path" = "$(jq -r .site_file "$m")" ] || die "the backup lists $path, which this kit never saves: refusing" ;;
 		esac
 		case /$path/ in */../* | */./*) die "the backup lists a path with . or ..: $path" ;; esac
@@ -57,8 +58,8 @@ restore_backup() {
 		src=$x/files$path dst=$path
 		[ "$path" != "$site_orig" ] || dst=$SITE
 		case $path in
-		"$PREFIX"/certs/* | /etc/epdg/ha/*.key | /etc/epdg/ha/*.pending | /etc/systemd/network/epdg-ha0.key)
-			# private keys: write when absent; never replace one that is there
+		"$PREFIX"/certs/* | /etc/epdg/ha/*.key | /etc/epdg/ha/*.pending | /etc/systemd/network/epdg-ha0.key | "$EASYCORE_ETC"/owner.json | "$EASYCORE_ETC"/tls/*)
+			# private keys, and the owner record (the hash of the owner token): write when absent; never replace one that is there
 			if [ ! -e "$dst" ]; then
 				_restore_place "$src" "$dst" "$mode" "$owner"
 			elif cmp -s "$src" "$dst"; then :
@@ -74,6 +75,8 @@ restore_backup() {
 	rm -rf -- "$W"
 	trap - EXIT
 	if [ "$DRY" = 1 ]; then say "dry run: nothing was written"; exit 0; fi
+	# the API's files are root-only whatever the directory mode the restore made
+	[ ! -d "$EASYCORE_ETC" ] || chmod 0700 "$EASYCORE_ETC" "$EASYCORE_ETC/tls" 2>/dev/null || true
 	RESTORED=1
 	say "restored; installing now (the images are built at this checkout, $(git_ rev-parse --short=12 HEAD 2>/dev/null || echo '?'))"
 	[ "$rc" = 0 ] || echo "note: a key or certificate was kept; compare it with its .new file before you start the stack" >&2

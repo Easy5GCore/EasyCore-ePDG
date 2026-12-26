@@ -11,7 +11,9 @@
 #
 # Saved: the site file; /opt/epdg/{certs,epdg,aaa,.base}, compose.yml and compose.ha.yml; /etc/epdg/ha (the HA
 # configuration, the pair key and the WireGuard key); /etc/epdg/node.yaml; the stack settings overrides (epdg.overrides.yaml, aaa.overrides.config); the networkd copy of the WireGuard
-# key; /etc/default/easycore-epdg. Not saved: logs, Docker images (rebuilt by the restore) and the ePDG's
+# key; /etc/default/easycore-epdg; and the management API's own files in /etc/easycore-epdg (owner.json with the hash of
+# the owner token, api.env, the API's TLS key and certificate), so a restored node keeps its owner and its pin. Not saved
+# there: offer.json and owner-preseed.json (an open owner code or preseed is never kept). Not saved: logs, Docker images (rebuilt by the restore) and the ePDG's
 # runtime state. manifest.json (inside the archive) records the kit commit, the image tags, the AAA pin, the host
 # name, the node letter, the time, and the sha256, mode and owner of every file. The backup holds private keys:
 # keep it where only you can read it.
@@ -59,7 +61,7 @@ add() { # add <path>: a file, or every file under a directory
 	else list+=("$1"); fi
 }
 add "$SITE"
-for p in "$PREFIX/certs" "$PREFIX/epdg" "$PREFIX/aaa" "$PREFIX/.base" "$PREFIX/compose.yml" "$PREFIX/compose.ha.yml" \
+for p in "$EASYCORE_ETC/owner.json" "$EASYCORE_ETC/api.env" "$EASYCORE_ETC/tls" "$PREFIX/certs" "$PREFIX/epdg" "$PREFIX/aaa" "$PREFIX/.base" "$PREFIX/compose.yml" "$PREFIX/compose.ha.yml" \
 	/etc/epdg/ha /etc/epdg/node.yaml /etc/epdg/epdg.overrides.yaml /etc/epdg/aaa.overrides.config /etc/systemd/network/epdg-ha0.key /etc/default/easycore-epdg; do
 	add "$p"
 done
