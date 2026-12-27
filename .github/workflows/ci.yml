@@ -1,0 +1,49 @@
+name: ci
+
+on:
+  pull_request:
+    branches: [main]
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  mgmt:
+    runs-on: ubuntu-latest
+    defaults:
+      run:
+        working-directory: mgmt
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: mgmt/go.mod
+          cache-dependency-path: mgmt/go.sum
+      - name: Vet
+        run: go vet ./...
+      # As the normal runner user. TestMakeBundleRoundTrip builds the API with the go toolchain and runs git, tar and bash.
+      - name: Test
+        run: go test -race ./...
+      - name: Staticcheck
+        run: go run honnef.co/go/tools/cmd/staticcheck@latest ./...
+
+  deploy:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Shellcheck
+        run: shellcheck -x -S warning deploy/*.sh deploy/lib*.sh
+      # The tests that need no host. Some skip themselves (a throw-away host, age, root); that is fine.
+      - name: Deploy tests
+        run: |
+          set -e
+          for t in deploy/tests/*.sh; do
+            echo "::group::$t"
+            bash "$t"
+            echo "::endgroup::"
+          done
+      # install.sh refuses a non-root run, so this one is run with sudo (it only writes a temporary state directory).
+      - name: Preseed test (as root)
+        run: sudo -n bash deploy/tests/preseed.sh

@@ -106,7 +106,7 @@ func newEnv(t *testing.T) *env { return newEnvWith(t, nil) }
 // newEnvWith is newEnv with a runner of the test's own (nil: the fake one). tweak changes the config before the server is made.
 func newEnvWith(t *testing.T, real Runner, tweak ...func(*Config)) *env {
 	t.Helper()
-	dir := t.TempDir()
+	dir := relTempDir(t)
 	cert := selfSigned(t, filepath.Join(dir, "etc"))
 	run := &fakeRunner{answer: map[string]string{}, fail: map[string]bool{}}
 	cfg := Config{Kit: filepath.Join(dir, "kit"), Etc: filepath.Join(dir, "etc"), State: filepath.Join(dir, "state"), Prefix: filepath.Join(dir, "opt"),

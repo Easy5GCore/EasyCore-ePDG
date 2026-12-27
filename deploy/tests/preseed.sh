@@ -4,6 +4,7 @@
 # stops at the missing site file after the preseed step.
 #   deploy/tests/preseed.sh
 set -euo pipefail
+[ "$(id -u)" = 0 ] || { echo "skipped: install.sh needs root; run it with sudo"; exit 0; }
 D=$(cd "$(dirname "$0")/.." && pwd)
 T=$(mktemp -d)
 trap 'rm -rf -- "$T"' EXIT

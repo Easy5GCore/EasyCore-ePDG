@@ -92,7 +92,7 @@ func jobOf(t *testing.T, b []byte) string {
 func TestReleaseUploadIsVerifiedListedAndDeleted(t *testing.T) {
 	e := newEnv(t)
 	tok := e.claim(t)
-	tree := t.TempDir()
+	tree := relTempDir(t)
 	bundleTree(t, tree, "1.5.0+easycore.0123456789ab", bundleCommit)
 	tgz, sha := tarGz(t, tree)
 	if c, _ := e.do(t, "GET", "/api/v1/releases", "", nil); c != 401 {
@@ -129,7 +129,7 @@ func TestReleaseRefusals(t *testing.T) {
 	e := newEnv(t)
 	tok := e.claim(t)
 	// not a kit bundle: no kit.bundle in it
-	tree := t.TempDir()
+	tree := relTempDir(t)
 	bundleTree(t, tree, "1.5.0+easycore.aaaaaaaaaaaa", bundleCommit, "kit.bundle")
 	tgz, sha := tarGz(t, tree)
 	if c, b := e.upload(t, tok, tgz, sha); c != 422 || !strings.Contains(string(b), "kit.bundle") {
@@ -142,7 +142,7 @@ func TestReleaseRefusals(t *testing.T) {
 	if c, _ := e.upload(t, tok, []byte("not a tarball"), ""); c != 422 {
 		t.Fatalf("garbage: %d", c)
 	}
-	tree = t.TempDir()
+	tree = relTempDir(t)
 	bundleTree(t, tree, "1.5.0+easycore.bbbbbbbbbbbb", bundleCommit)
 	if err := os.WriteFile(filepath.Join(tree, "bin/easycore-epdg-api"), []byte("tampered"), 0o755); err != nil {
 		t.Fatal(err)
@@ -151,7 +151,7 @@ func TestReleaseRefusals(t *testing.T) {
 	if c, b := e.upload(t, tok, tgz, sha); c != 422 {
 		t.Fatalf("tampered: %d %s", c, b)
 	}
-	if err := WriteBundleManifest(t.TempDir(), "1.0.0", "abc", ""); err == nil {
+	if err := WriteBundleManifest(relTempDir(t), "1.0.0", "abc", ""); err == nil {
 		t.Fatal("a manifest without a full commit")
 	}
 }
@@ -160,7 +160,7 @@ func TestReleaseRefusals(t *testing.T) {
 func (e *env) stage(t *testing.T, tok string, drop ...string) string {
 	t.Helper()
 	const v = "1.5.0+easycore.0123456789ab"
-	tree := t.TempDir()
+	tree := relTempDir(t)
 	bundleTree(t, tree, v, bundleCommit, drop...)
 	tgz, sha := tarGz(t, tree)
 	if c, b := e.upload(t, tok, tgz, sha); c != 201 {
@@ -243,7 +243,12 @@ func TestUpgradeFromAReleaseStopsAtEachFailure(t *testing.T) {
 		}, "refusing", []string{"docker load", "checkout", "install.sh"}},
 		{"local changes", func(e *env, _ string) { e.run.answer[gitKey(e, "status --porcelain")] = " M deploy/x\n" }, "local changes", []string{"docker load", "checkout"}},
 		{"image load", func(e *env, _ string) { e.run.answer["docker load"] = "no space"; e.run.fail["docker load"] = true }, "docker load", []string{"checkout", "install.sh"}},
-		{"tampered staged file", func(_ *env, dir string) { _ = os.WriteFile(filepath.Join(dir, "images/aaa.tar"), []byte("x"), 0o644) }, "no longer matches", []string{"fetch", "docker load", "install.sh"}},
+		{"tampered staged file", func(_ *env, dir string) {
+			f := filepath.Join(dir, "images/aaa.tar")
+			_ = os.Chmod(filepath.Dir(f), 0o755)
+			_ = os.Chmod(f, 0o644)
+			_ = os.WriteFile(f, []byte("x"), 0o644)
+		}, "no longer matches", []string{"fetch", "docker load", "install.sh"}},
 		{"install", func(e *env, _ string) {
 			e.run.fail[e.s.cfg.deploy("install.sh")] = true
 			e.run.answer[e.s.cfg.deploy("install.sh")] = "boom"
@@ -322,7 +327,7 @@ func TestMakeBundleRoundTrip(t *testing.T) {
 			t.Skipf("%s is not installed", c)
 		}
 	}
-	repo := t.TempDir()
+	repo := relTempDir(t)
 	kit, _ := filepath.Abs("../../..")
 	for _, f := range []string{"Makefile", "deploy/pair.pin", "deploy/aaa/upstream/UPSTREAM", "tools/make-bundle.sh"} {
 		b, err := os.ReadFile(filepath.Join(kit, f))
@@ -349,13 +354,13 @@ func TestMakeBundleRoundTrip(t *testing.T) {
 	headOut, _ := exec.Command("git", "-C", repo, "rev-parse", "HEAD").Output()
 	head := strings.TrimSpace(string(headOut))
 
-	api := filepath.Join(t.TempDir(), "easycore-epdg-api")
+	api := filepath.Join(relTempDir(t), "easycore-epdg-api")
 	build := exec.Command("go", "build", "-o", api, "./cmd/easycore-epdg-api")
 	build.Dir = "../.."
 	if out, err := build.CombinedOutput(); err != nil {
 		t.Fatalf("go build: %v %s", err, out)
 	}
-	bin := t.TempDir()
+	bin := relTempDir(t)
 	stub := `#!/bin/sh
 case "$1" in
 image) exit 1 ;;
@@ -368,10 +373,10 @@ esac
 	if err := os.WriteFile(filepath.Join(bin, "docker"), []byte(stub), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	ha := t.TempDir()
+	ha := relTempDir(t)
 	_ = os.WriteFile(filepath.Join(ha, "easycore-ha"), []byte("ha"), 0o755)
 	_ = os.WriteFile(filepath.Join(ha, "easycore-ha.service"), []byte("unit"), 0o644)
-	out := t.TempDir()
+	out := relTempDir(t)
 	cmd := exec.Command("bash", filepath.Join(repo, "tools/make-bundle.sh"), "--out", out, "--ha-dist", ha)
 	cmd.Dir = repo
 	cmd.Env = append(os.Environ(), "PATH="+bin+":"+os.Getenv("PATH"), "STUB_API="+api)
@@ -387,7 +392,7 @@ esac
 		t.Fatalf("bundle %s, want %s", tgzPath, wantName)
 	}
 	// the git bundle in it is a real one of HEAD
-	un := t.TempDir()
+	un := relTempDir(t)
 	if o, err := exec.Command("tar", "-xzf", tgzPath, "-C", un).CombinedOutput(); err != nil {
 		t.Fatalf("tar: %v %s", err, o)
 	}

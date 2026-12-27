@@ -22,6 +22,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"io/fs"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -113,14 +114,14 @@ func (s *Server) uploadRelease(w http.ResponseWriter, r *http.Request, _ *Owner)
 	}
 	// a staged tree that is not a kit bundle is removed again: it would sit there for nothing
 	if err := checkBundle(st.Manifest); err != nil {
-		_ = os.RemoveAll(st.Dir)
+		_ = removeTree(st.Dir)
 		s.problem(w, 422, "release.refused", err.Error())
 		return
 	}
 	meta := &stagedRelease{Version: st.Manifest.Version, SHA256: st.SHA256, Size: rcv.Size, SignedBy: st.SignedBy, Pinned: st.Pinned, UploadedAt: s.cfg.Now().UTC(), Manifest: st.Manifest}
 	b, _ := json.MarshalIndent(meta, "", "  ")
 	if err := os.WriteFile(st.Dir+".meta.json", append(b, '\n'), 0o600); err != nil {
-		_ = os.RemoveAll(st.Dir)
+		_ = removeTree(st.Dir)
 		s.fail(w, err)
 		return
 	}
@@ -167,7 +168,7 @@ func (s *Server) deleteRelease(w http.ResponseWriter, r *http.Request, _ *Owner)
 		s.problem(w, 404, "release.none", "no such staged release")
 		return
 	}
-	if err := os.RemoveAll(s.releaseDir(v)); err != nil {
+	if err := removeTree(s.releaseDir(v)); err != nil {
 		s.fail(w, err)
 		return
 	}
@@ -293,4 +294,16 @@ func (s *Server) haRestartController(w http.ResponseWriter, r *http.Request, _ *
 	s.kitJob(w, r, "restart_controller", "Restart the HA controller", func(ctx context.Context, jc *JobCtx) error {
 		return s.step(ctx, jc, "restart easycore-ha.service", Cmd{Name: "systemctl", Args: []string{"restart", "easycore-ha.service"}})
 	})
+}
+
+// removeTree removes a staged release tree. Staging makes the tree read-only, which only root can remove without
+// help, so the directories are opened again first (a non-root API user or test run works the same as root).
+func removeTree(dir string) error {
+	_ = filepath.WalkDir(dir, func(p string, e fs.DirEntry, err error) error {
+		if err == nil && e.IsDir() {
+			_ = os.Chmod(p, 0o755)
+		}
+		return nil
+	})
+	return os.RemoveAll(dir)
 }

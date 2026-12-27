@@ -428,7 +428,7 @@ func TestJobsSurviveAnAPIRestart(t *testing.T) {
 }
 
 func TestOldJobsAreDroppedWithTheirFiles(t *testing.T) {
-	dir := t.TempDir()
+	dir := relTempDir(t)
 	m := NewJobs(time.Now, nil, dir)
 	for i := 0; i < maxJobs+5; i++ {
 		if _, err := m.Submit("k", "t", func(context.Context, *JobCtx) error { return nil }); err != nil {
