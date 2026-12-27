@@ -46,6 +46,9 @@ type SField struct {
 	Derived bool `json:"derived,omitempty"`
 
 	aaa []aaaTarget
+	// erl is the application environment key of a setting the kit's template does not write: the merge adds
+	// {erl, value} to the vectorcore_aaa environment (the AAA reads it with application:get_env).
+	erl string
 }
 
 type aaaTarget struct {
@@ -159,8 +162,31 @@ func aaaV(key string) aaaTarget {
 }
 func (f SField) at(t ...aaaTarget) SField { f.aaa = t; return f }
 
-// AAAFields is the vectorcore-aaa configuration the kit renders (deploy/aaa.config.in).
-var AAAFields = []SField{
+// env marks a setting that is added to the vectorcore_aaa environment when the template does not hold it.
+func (f SField) env(key string) SField {
+	f.erl = key
+	f.Optional = true
+	if f.Kind == kInt {
+		f.aaa = []aaaTarget{aaaV(key)}
+	} else {
+		f.aaa = []aaaTarget{aaaQ(key)}
+	}
+	return f
+}
+
+// appEnv is the four settings vectorcore-aaa reads per Diameter application (upstream aaa_diameter_*.erl).
+func appEnv(app, label, host string) []SField {
+	g := "Per-Application Diameter Identity (" + label + ")"
+	return []SField{
+		ft("env.dia_"+app+"_origin_host", g, label+" Origin Host", "Origin-Host the "+label+" application sends. Upstream's own default is "+host+"; the kit does not set it, so the listener's Origin Host is not used here.", host).env("dia_" + app + "_origin_host"),
+		ft("env.dia_"+app+"_origin_realm", g, label+" Origin Realm", "Origin-Realm the "+label+" application sends. Upstream's own default is localdomain.", "localdomain").env("dia_" + app + "_origin_realm"),
+		fi("env.dia_"+app+"_vendor_id", g, label+" Vendor ID", "Vendor-Id the "+label+" application sends.", "0", 0, 4294967295).env("dia_" + app + "_vendor_id"),
+		fi("env.dia_"+app+"_transmit_timer", g, label+" Transmit Timer (ms)", "Milliseconds before an unanswered "+label+" request times out.", "10000", 1, 3600000).env("dia_" + app + "_transmit_timer"),
+	}
+}
+
+// aaaBase is the vectorcore-aaa configuration the kit renders (deploy/aaa.config.in).
+var aaaBase = []SField{
 	ft("diameter.origin_host", "Diameter Identity", "Origin Host", "The AAA's Diameter identity (aaa.epc.mnc<MNC>.mcc<MCC>.3gppnetwork.org). The peers (ePDG, HSS, PGW) address it by this name.", "").req().at(aaaQ("origin_host")),
 	ft("diameter.origin_realm", "Diameter Identity", "Origin Realm", "The AAA's Diameter realm.", "").req().at(aaaQ("origin_realm")),
 	fi("diameter.vendor_id", "Diameter Identity", "Vendor ID", "Vendor-Id in the capabilities exchange; 0 for none.", "0", 0, 4294967295).at(aaaV("vendor_id")),
@@ -179,7 +205,22 @@ var AAAFields = []SField{
 	fe("logging.error_level", "Logging", "Error Log Level", "Level of error.log.", "error", logLevels...).at(aaaT(`"error.log"`, `\{level,\s*([a-z]+)\}`)),
 	fi("logging.file_size", "Logging", "Log File Size (bytes)", "Size at which console.log and error.log rotate.", "10485760", 1024, 1<<31).at(aaaT(`"console.log"`, `\{size,\s*([0-9]+)\}`), aaaT(`"error.log"`, `\{size,\s*([0-9]+)\}`)),
 	fi("logging.file_count", "Logging", "Log Files Kept", "Rotated log files kept.", "3", 1, 1000).at(aaaT(`"console.log"`, `\{count,\s*([0-9]+)\}`), aaaT(`"error.log"`, `\{count,\s*([0-9]+)\}`)),
+	ft("logging.log_root", "Logging", "Log Directory", "Directory of the AAA's log files, relative to its working directory (lager log_root).", "log").at(aaaQ("log_root")),
+	fb("logging.colored", "Logging", "Coloured Console Log", "ANSI colours in the console log.", "false").at(aaaV("colored")),
+	ft("logging.crash_log", "Logging", "Crash Log File", "File name of the Erlang crash log (lager crash_log), under the log directory.", "crash.log").at(aaaQ("crash_log")),
+	fb("logging.error_logger_redirect", "Logging", "Redirect error_logger", "Send Erlang's error_logger reports to lager.", "true").at(aaaV("error_logger_redirect")),
+	ft("env.origin_host", "Per-Application Diameter Identity (SWx)", "SWx Session Origin Host", "Origin-Host the SWx application builds its Session-Ids from (the plain origin_host environment key). Upstream's own default is epdg.localdomain.", "epdg.localdomain").env("origin_host"),
 }
+
+// AAAFields is the whole vectorcore-aaa configuration: the kit's template keys and the keys the AAA reads from
+// its environment that the template does not write.
+var AAAFields = func() []SField {
+	f := append([]SField{}, aaaBase...)
+	f = append(f, appEnv("swm", "SWm", "aaa.localdomain")...)
+	f = append(f, appEnv("swx", "SWx", "epdg.localdomain")...)
+	f = append(f, appEnv("s6b", "S6b", "aaa.localdomain")...)
+	return append(f, appEnv("sta", "STa", "aaa.localdomain")...)
+}()
 
 // Stack is one of the two configurations.
 type Stack struct {
@@ -622,6 +663,20 @@ func mergeAAA(st *Stack, text string, o map[string]string) (string, error) {
 					lines[i] = l[:m[2]] + out + l[m[3]:]
 					hit = true
 					break
+				}
+			}
+			if !hit && f.erl != "" {
+				// A key the template does not write: added to the environment, after the AKA' network name.
+				ins := v
+				if f.Kind == kText {
+					ins = `"` + v + `"`
+				}
+				for i, l := range lines {
+					if !strings.HasPrefix(strings.TrimSpace(l), "%%") && strings.Contains(l, "{eap_aka_prime_network_name,") {
+						lines[i] = l + ",\n   {" + f.erl + ", " + ins + "}"
+						hit = true
+						break
+					}
 				}
 			}
 			if !hit {
