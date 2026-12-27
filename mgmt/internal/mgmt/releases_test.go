@@ -4,6 +4,7 @@ import (
 	"archive/tar"
 	"bytes"
 	"compress/gzip"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -15,6 +16,7 @@ import (
 	"path/filepath"
 	"strings"
 	"testing"
+	"time"
 )
 
 const bundleCommit = "0123456789abcdef0123456789abcdef01234567"
@@ -422,5 +424,103 @@ esac
 	}
 	if !e.run.ran("docker load") || !e.run.ran("api.sh install --binary") || !e.run.ran("controller --from") {
 		t.Fatalf("calls: %+v", e.run.calls)
+	}
+}
+
+func (f *fakeRunner) count(sub string) int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	n := 0
+	for _, c := range f.calls {
+		if strings.Contains(c.Name+" "+strings.Join(c.Args, " "), sub) {
+			n++
+		}
+	}
+	return n
+}
+
+func staleController(e *env, role string, stale bool) {
+	e.run.answer["easycore-ha status -json"] = `{"node":"b","role":"` + role + `"}`
+	e.run.answer["easycore-ha version"] = "easycore-ha v0.5.6\n"
+	e.run.answer["systemctl show -p MainPID"] = "4242\n"
+	exe := "/usr/local/bin/easycore-ha"
+	if stale {
+		exe += " (deleted)"
+	}
+	e.run.answer["readlink /proc/4242/exe"] = exe + "\n"
+}
+
+func TestControllerStateIsReported(t *testing.T) {
+	e := newEnv(t)
+	tok := e.claim(t)
+	for _, c := range []struct {
+		stale   bool
+		running string
+	}{{true, ""}, {false, "v0.5.6"}} {
+		staleController(e, "standby", c.stale)
+		code, b := e.do(t, "GET", "/api/v1/ha", tok, nil)
+		var got struct {
+			Controller ControllerState `json:"controller"`
+		}
+		if code != 200 || json.Unmarshal(b, &got) != nil {
+			t.Fatalf("%d %s", code, b)
+		}
+		if got.Controller.Stale != c.stale || got.Controller.InstalledVersion != "v0.5.6" || got.Controller.RunningVersion != c.running || !got.Controller.Running {
+			t.Fatalf("stale=%v: %+v", c.stale, got.Controller)
+		}
+	}
+	if code, b := e.do(t, "GET", "/api/v1/status", tok, nil); code != 200 || !strings.Contains(string(b), `"controller"`) {
+		t.Fatalf("status has the controller: %d %s", code, b)
+	}
+}
+
+func TestStaleControllerRestartsOnlyOnAStandby(t *testing.T) {
+	e := newEnv(t)
+	ctx := context.Background()
+	// the active node is never restarted, however often the check runs
+	staleController(e, "active", true)
+	e.s.reconcileController(ctx)
+	e.s.reconcileController(ctx)
+	// a controller that is not stale is left alone, on a standby too
+	staleController(e, "standby", false)
+	e.s.reconcileController(ctx)
+	// an unpaired node (no controller answer) is left alone
+	e.run.answer["easycore-ha status -json"] = ""
+	staleController(e, "standby", true)
+	e.run.answer["easycore-ha status -json"] = ""
+	e.s.reconcileController(ctx)
+	time.Sleep(100 * time.Millisecond)
+	if n := e.run.count("systemctl restart easycore-ha.service"); n != 0 {
+		t.Fatalf("restarted %d times where it must not", n)
+	}
+	// stale on a standby: restarted once, audited, and not again for the same process
+	staleController(e, "standby", true)
+	e.s.reconcileController(ctx)
+	e.s.reconcileController(ctx)
+	deadline := time.Now().Add(3 * time.Second)
+	for e.run.count("systemctl restart easycore-ha.service") == 0 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	time.Sleep(100 * time.Millisecond)
+	if n := e.run.count("systemctl restart easycore-ha.service"); n != 1 {
+		t.Fatalf("restarts: %d, want 1", n)
+	}
+	al, _ := os.ReadFile(e.s.cfg.AuditLog)
+	if !strings.Contains(string(al), "restart_controller.auto") {
+		t.Fatalf("audit: %s", al)
+	}
+	// the active node's controller is refreshed once it is a standby (a new process shows as a new key)
+	staleController(e, "active", true)
+	e.s.reconcileController(ctx)
+	staleController(e, "standby", true)
+	e.run.answer["systemctl show -p MainPID"] = "5151\n"
+	e.run.answer["readlink /proc/5151/exe"] = "/usr/local/bin/easycore-ha (deleted)\n"
+	e.s.reconcileController(ctx)
+	deadline = time.Now().Add(3 * time.Second)
+	for e.run.count("systemctl restart easycore-ha.service") < 2 && time.Now().Before(deadline) {
+		time.Sleep(20 * time.Millisecond)
+	}
+	if n := e.run.count("systemctl restart easycore-ha.service"); n != 2 {
+		t.Fatalf("restarts after the standby change: %d, want 2", n)
 	}
 }

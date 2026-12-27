@@ -39,6 +39,9 @@ type Server struct {
 	lmKick chan struct{}
 	// alerts remembers when each derived alert began (alerts_http.go).
 	alerts alerts.Tracker
+	// ctlTried is the stale controller process the automatic restart has tried (controller.go).
+	ctlMu    sync.Mutex
+	ctlTried string
 }
 
 // New makes a server. run nil runs commands on the host.
@@ -157,6 +160,7 @@ func (s *Server) Serve(ctx context.Context) error {
 	go s.serveLocal(ctx)
 	go s.runRole(ctx)
 	go s.reconcileLoop(ctx)
+	go s.controllerLoop(ctx)
 	s.log.Info("easycore-epdg-api starting", "addr", s.cfg.Listen, "version", Version)
 	return s.serveListeners(ctx, tlsCfg)
 }

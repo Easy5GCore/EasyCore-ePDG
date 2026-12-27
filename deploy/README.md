@@ -301,8 +301,14 @@ deletes. Then `POST /api/v1/upgrade {"release": "<version>"}` runs the documente
 is hashed again, the checkout is fetched from the bundle's `kit.bundle` and must be the manifest's commit, the images are
 `docker load`ed (so `install.sh` builds nothing), then `install.sh`, `pair.sh controller --from <bundle>/ha` and
 `pair.sh render` on a pair node, and the API is reinstalled detached with `api.sh install --binary` (the job record
-survives the API's restart). A running `easycore-ha` keeps its old binary until `POST /api/v1/ha/restart-controller`
-(a job; refused on the active node), which EasyManager calls on the old active node after the switchover.
+survives the API's restart). A running `easycore-ha` keeps its old binary until it restarts, and the API sees that: `GET /api/v1/ha`
+and `GET /api/v1/status` carry `controller: {running_version, installed_version, stale}` (stale: the process runs a
+binary that was replaced on disk; `running_version` is only given when it is the installed one). A stale controller
+on a standby node is restarted by the API itself, once per stale process, with an audit entry
+`restart_controller.auto`. It never restarts the controller on the active node: that node's stale controller is
+refreshed by the same check the next time it is the standby, with no manual step. `POST /api/v1/ha/restart-controller`
+(a job; refused on the active node) does the same restart on demand, which EasyManager calls on the old active node
+after the switchover.
 
 ## Certificates
 
@@ -398,7 +404,7 @@ and syslog, runs one at a time as a job, and `GET /api/v1/jobs/{id}` has its log
 | `POST /api/v1/ha/reseed` | The controller's re-seed of the standby, on its control socket |
 | `GET /api/v1/ha/switchover-key` | The key the packet core signs Make Active with, `{key, key_id}`: HMAC of the pair key, so it opens the signed switchover and nothing else. A secret: owner only, audited with its `key_id`, never logged, never cached. EasyManager gives it to the core (`PUT /ha/cluster/epdg/switchover-key`) |
 | `POST /api/v1/releases`, `GET /api/v1/releases`, `DELETE /api/v1/releases/{version}` | The release bundle store (see "Offline: the release bundle"): a verified upload, the list, delete |
-| `POST /api/v1/ha/restart-controller` | A job: `systemctl restart easycore-ha.service` so it runs the binary an upgrade installed. Refused on the active node |
+| `POST /api/v1/ha/restart-controller` | A job: `systemctl restart easycore-ha.service` so it runs the binary an upgrade installed. Refused on the active node; the API also does it by itself on a standby whose controller is stale (`controller.stale` in `GET /ha`) |
 | `POST /api/v1/upgrade {release}` | The same upgrade from a staged release bundle: no git fetch from the internet, no image build, no Go build |
 | `POST /api/v1/upgrade` | `ref` + `expected_commit` fetched from github.com/Easy5GCore/EasyCore-ePDG, or an uploaded git bundle with its sha256; then the documented upgrade (`install.sh`, `pair.sh controller`, `pair.sh render`) as a job. A pair is upgraded active first, then Make Active, then the other node, which EasyManager orchestrates |
 | `GET /api/v1/certs`, `POST /certs/regenerate` | The ePDG and AAA certificates and their expiry; new ones through `gen-certs.sh` |

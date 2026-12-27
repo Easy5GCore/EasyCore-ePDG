@@ -273,7 +273,7 @@ func (s *Server) doUpgradeRelease(ctx context.Context, jc *JobCtx, in upgradeIn,
 		_, _ = s.run.Run(ctx, Cmd{Name: "systemd-run", Args: []string{"--on-active=3", "--unit=easycore-epdg-api-upgrade", s.cfg.deploy("api.sh"), "install", "--binary", filepath.Join(dir, "bin", "easycore-epdg-api")}, Managed: true})
 	}
 	if in.RestartController && controller {
-		jc.Logf("== the controller is restarted by the caller on the standby (POST /api/v1/ha/restart-controller); the running one keeps its old binary until then")
+		jc.Logf("== the controller is restarted by the caller on the standby (POST /api/v1/ha/restart-controller); the running one keeps its old binary until then (the API restarts a stale controller by itself once the node is a standby)")
 	}
 	return nil
 }
@@ -291,9 +291,13 @@ func (s *Server) haRestartController(w http.ResponseWriter, r *http.Request, _ *
 		s.problem(w, 409, "ha.active", "this node is the active node: restarting its controller would drop the service; Make Active on the other node first")
 		return
 	}
-	s.kitJob(w, r, "restart_controller", "Restart the HA controller", func(ctx context.Context, jc *JobCtx) error {
-		return s.step(ctx, jc, "restart easycore-ha.service", Cmd{Name: "systemctl", Args: []string{"restart", "easycore-ha.service"}})
-	})
+	j, err := s.restartControllerJob("restart_controller")
+	if err != nil {
+		s.problem(w, 429, "busy", err.Error())
+		return
+	}
+	s.audit.Write(AuditEntry{Action: "restart_controller", Target: j.ID, Result: "queued", Remote: clientIP(r)})
+	s.json(w, 202, map[string]any{"job_id": j.ID})
 }
 
 // removeTree removes a staged release tree. Staging makes the tree read-only, which only root can remove without

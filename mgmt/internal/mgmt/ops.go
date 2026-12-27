@@ -413,7 +413,7 @@ func (s *Server) haGet(w http.ResponseWriter, r *http.Request, _ *Owner) {
 		"check": map[string]any{"ok": cerr == nil, "output": tail(chk, 40)},
 		"link":  strings.TrimSpace(link), "pair_status": ps,
 		// the public key of this node's WireGuard key (public by nature), and whether a pair key and a new one wait here
-		"wg_public_key": s.wgPublic(), "pair_key_present": s.fileExists("pair.key") || s.fileExists("pair.key.pending"), "pending_pair_key": s.fileExists("pair.key.pending"),
+		"controller": s.controllerState(r.Context()), "wg_public_key": s.wgPublic(), "pair_key_present": s.fileExists("pair.key") || s.fileExists("pair.key.pending"), "pending_pair_key": s.fileExists("pair.key.pending"),
 	})
 }
 
@@ -471,14 +471,15 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request, o *Owner) {
 	site, siteErr := s.readSite()
 	ha, paired := s.haStatus(ctx)
 	out := map[string]any{
-		"node":    map[string]any{"letter": site["NODE_ID"], "name": site["NODE_NAME"], "management": site["MGMT_IP"], "installed": siteErr == nil},
-		"kit":     s.kitRevision(ctx),
-		"api":     Version,
-		"paired":  paired,
-		"ha":      ha,
-		"units":   s.unitStates(ctx),
-		"owner":   map[string]any{"manager_name": o.ManagerName, "manager_url": o.ManagerURL, "claimed_at": o.ClaimedAt},
-		"pending": nil,
+		"node":       map[string]any{"letter": site["NODE_ID"], "name": site["NODE_NAME"], "management": site["MGMT_IP"], "installed": siteErr == nil},
+		"kit":        s.kitRevision(ctx),
+		"api":        Version,
+		"paired":     paired,
+		"ha":         ha,
+		"controller": s.controllerState(ctx),
+		"units":      s.unitStates(ctx),
+		"owner":      map[string]any{"manager_name": o.ManagerName, "manager_url": o.ManagerURL, "claimed_at": o.ClaimedAt},
+		"pending":    nil,
 	}
 	if paired {
 		out["role"] = ha["role"]
