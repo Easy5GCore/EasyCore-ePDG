@@ -55,6 +55,10 @@ type Config struct {
 	ReleaseKeys string
 	// DiagExec runs the diagnostics' programs; nil is the real runner (tests set a fake).
 	DiagExec diag.Exec
+	// InspectDir is where mock-restore stages are unpacked (default /run/easycore-epdg-api/inspect, which is tmpfs;
+	// <State>/inspect when that is missing or too small). HostRoot is put in front of every live path the inspect reads (tests).
+	InspectDir string
+	HostRoot   string
 }
 
 // Defaults fills what is empty.

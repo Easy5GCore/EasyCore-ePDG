@@ -42,6 +42,8 @@ type Server struct {
 	// ctlTried is the stale controller process the automatic restart has tried (controller.go).
 	ctlMu    sync.Mutex
 	ctlTried string
+	// insp holds the mock-restore stages (inspect.go).
+	insp inspectMgr
 }
 
 // New makes a server. run nil runs commands on the host.
@@ -56,6 +58,7 @@ func New(cfg Config, run Runner, log *slog.Logger) *Server {
 	a := NewAudit(cfg.AuditLog, cfg.Now)
 	s := &Server{cfg: cfg, run: run, audit: a, log: log, rl: map[string]bucket{}}
 	s.jobs = NewJobs(cfg.Now, a, filepath.Join(cfg.State, "jobs"))
+	s.inspectCleanup()
 	s.initOS(realHost{}, hostjob.OSFS{}, hostjob.ExecSystemd{}, hostjob.SystemClock{})
 	return s
 }
@@ -106,6 +109,10 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /api/v1/metrics/node", own(s.nodeMetrics))
 	m.HandleFunc("POST /api/v1/backups/full", own(s.backup))
 	m.HandleFunc("POST /api/v1/restore", own(s.restore))
+	m.HandleFunc("POST /api/v1/backups/inspect", own(s.inspectCreate))
+	m.HandleFunc("GET /api/v1/backups/inspect/{stage}/items", own(s.inspectItems))
+	m.HandleFunc("GET /api/v1/backups/inspect/{stage}/items/{id...}", own(s.inspectItem))
+	m.HandleFunc("DELETE /api/v1/backups/inspect/{stage}", own(s.inspectDelete))
 	m.HandleFunc("GET /api/v1/ha", own(s.haGet))
 	m.HandleFunc("GET /api/v1/ha/pair/recipient", own(s.haRecipient))
 	m.HandleFunc("POST /api/v1/ha/pair/keys", own(s.haPairKeys))
