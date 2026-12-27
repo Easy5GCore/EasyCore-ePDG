@@ -142,8 +142,12 @@ cmd_install() {
 	fi
 	say "the management API listens on https://$LISTEN"
 	echo "certificate fingerprint (SHA-256): $("$BIN" fingerprint)"
-	echo "owner: $("$BIN" owner-show)"
-	echo "Claim it from EasyManager: run 'easycore-epdg-api owner-code' here as root and paste the code (one use, 1 hour)."
+	OWNER=$("$BIN" owner-show)
+	echo "owner: $OWNER"
+	# The claim hint is for a node nobody owns yet; an owned node already has its manager.
+	if [ "$OWNER" = "not owned" ]; then
+		echo "Claim it from EasyManager: run 'easycore-epdg-api owner-code' here as root and paste the code (one use, 1 hour)."
+	fi
 }
 
 case $CMD in
