@@ -85,6 +85,13 @@ cmd_install() {
 	# the OS settings the API offers: nftables (firewall), chrony (time), rsyslog (log shipping), growpart (disk growth)
 	apt_need nft:nftables chronyd:chrony rsyslogd:rsyslog growpart:cloud-guest-utils
 	[ -n "$BINARY" ] || apt_need docker:docker.io
+	# node-exporter: host metrics on the loopback address only; the API serves them as GET /api/v1/metrics/node (owner token), so no port is opened
+	apt_need prometheus-node-exporter:prometheus-node-exporter
+	if ! grep -qs -- '--web.listen-address=127.0.0.1:9100' /etc/default/prometheus-node-exporter; then
+		printf '# Written by deploy/api.sh: loopback only; EasyManager reads it through the management API.\nARGS="--web.listen-address=127.0.0.1:9100"\n' >/etc/default/prometheus-node-exporter
+		systemctl restart prometheus-node-exporter 2>/dev/null || true
+	fi
+	systemctl enable --now prometheus-node-exporter >/dev/null 2>&1 || true
 	install -d -m 0755 "$STATE"
 	local out=$STATE/api-$rev
 	if [ -n "$BINARY" ]; then
