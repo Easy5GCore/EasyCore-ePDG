@@ -3,7 +3,7 @@ module github.com/Easy5GCore/EasyCore-ePDG/mgmt
 go 1.27.5
 
 require (
-	github.com/Easy5GCore/EasyCore-HA v0.5.2
+	github.com/Easy5GCore/EasyCore-HA v0.5.3
 	gopkg.in/yaml.v3 v3.0.1
 )
 
