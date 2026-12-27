@@ -7,6 +7,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"regexp"
 	"strings"
 	"testing"
 )
@@ -406,5 +407,74 @@ func TestAdminPassThrough(t *testing.T) {
 	up.Close()
 	if c, _ := e.do(t, "GET", "/api/v1/epdg/clients", tok, nil); c != 503 {
 		t.Errorf("down: %d", c)
+	}
+}
+
+func TestEveryAAAKeyIsCatalogued(t *testing.T) {
+	// every key the AAA reads with application:get_env (upstream src) and every key the kit's template writes is in the catalogue
+	have := map[string]bool{}
+	for _, f := range AAAFields {
+		if f.erl != "" {
+			have[f.erl] = true
+		}
+		for _, a := range f.aaa {
+			have[strings.Trim(strings.SplitN(a.line, ",", 2)[0], "{")] = true
+		}
+	}
+	// handled by diameter.* (the diameter list) and the lager handlers
+	have["diameter"] = true
+	re := regexp.MustCompile(`get_env\(\s*(?:\?ENV_APP_NAME|vectorcore_aaa)\s*,\s*([a-z_0-9]+)`)
+	src, _ := filepath.Glob(filepath.Join(kitRoot, "deploy", "aaa", "upstream", "src", "*.erl"))
+	if len(src) == 0 {
+		t.Skip("the AAA sources are not in this checkout")
+	}
+	n := 0
+	for _, p := range src {
+		b, _ := os.ReadFile(p)
+		for _, m := range re.FindAllStringSubmatch(string(b), -1) {
+			n++
+			if !have[m[1]] {
+				t.Errorf("%s reads %s, the catalogue lacks it", filepath.Base(p), m[1])
+			}
+		}
+	}
+	if n < 15 {
+		t.Errorf("found only %d get_env keys: the pattern no longer matches the sources", n)
+	}
+	// the template's own top-level and lager keys
+	tpl, _ := os.ReadFile(filepath.Join(kitRoot, "deploy", "aaa.config.in"))
+	for _, m := range regexp.MustCompile(`\{(log_root|colored|crash_log|error_logger_redirect|eap_aka_prime_network_name)\b`).FindAllStringSubmatch(string(tpl), -1) {
+		if !have[m[1]] {
+			t.Errorf("aaa.config.in writes %s, the catalogue lacks it", m[1])
+		}
+	}
+}
+
+func TestMergeAAAAddsKeysTheTemplateLacks(t *testing.T) {
+	st := Stacks["aaa"]
+	_, text, err := st.baseline(kitRoot, testSite)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o, err := st.ParseOverrides("env.dia_swm_origin_host = \"aaa.example\"\nenv.dia_swm_transmit_timer = 15000\nlogging.colored = true\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Merge(text, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, w := range []string{`{dia_swm_origin_host, "aaa.example"}`, `{dia_swm_transmit_timer, 15000}`, `{colored, true}`} {
+		if !strings.Contains(got, w) {
+			t.Errorf("merged file lacks %s:\n%s", w, got)
+		}
+	}
+	// still one Erlang term: the environment list stays well formed
+	if strings.Count(got, "[{vectorcore_aaa,") != 1 || !strings.Contains(got, "{dia_swm_transmit_timer, 15000}\n  ]}") {
+		t.Errorf("environment list malformed:\n%s", got)
+	}
+	again, _ := st.Merge(text, o)
+	if again != got {
+		t.Error("not deterministic")
 	}
 }
