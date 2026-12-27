@@ -565,7 +565,8 @@ func (e *kindEnv) revertMgmt(ctx context.Context, c *hostjob.Call) error {
 	return nil
 }
 
-// commitMgmt makes the new address the API's own: api.env, and the site file's MGMT_IP when it named a removed address.
+// commitMgmt makes the new address the API's own: api.env, the site file's MGMT_IP when it named a removed address, and
+// the API certificate's names (the key stays: tlsreissue.go).
 func (e *kindEnv) commitMgmt(ctx context.Context, c *hostjob.Call) error {
 	a, err := hostjob.DecodeArgs[mgmtArgs](c.Args)
 	if err != nil {
@@ -592,6 +593,7 @@ func (e *kindEnv) commitMgmt(ctx context.Context, c *hostjob.Call) error {
 		}
 	}
 	e.followSite(c, a)
+	e.followCertificate(c, a)
 	_ = e.saveState("management", map[string]any{"management": a.New, "resolvers": a.Resolvers})
 	dropSnapshot(e.h, e.cfg, c.ID)
 	return nil

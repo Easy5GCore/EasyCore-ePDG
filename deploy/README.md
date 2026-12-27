@@ -452,8 +452,11 @@ The API listens on the old and the new address while the change waits (`IP_FREEB
 yet); **the confirm only counts when it arrives on the new address**, from the new path, and then the new address goes into
 `EPDG_API_LISTEN` in `api.env` and the old listener closes; a confirm on the old address is `409 management.wrong_address`.
 `MGMT_IP` in the site file follows when it named a removed address (apply the settings so the pair files follow). On a
-pair the change is per node. The API's certificate keeps its key (the pin), but its SAN lists the old address only: the
-owner pins the key, not the name.
+pair the change is per node. After the confirm the API's certificate is signed again for the new address, the way
+`api.sh install --new-cert` does it: **the key stays** (the owner's SPKI pin holds), the new listen address joins the SAN and
+the old one leaves it unless the NIC still holds it; the host name stays. A certificate staged for a later key change is
+signed again with its own key (its acknowledged SPKI holds too). A certificate that was uploaded (not self-signed) is not
+touched and the job log says so. The API serves the new certificate at its next handshake, with no restart.
 
 **Lock-out protections.**
 
