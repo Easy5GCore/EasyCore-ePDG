@@ -10,6 +10,8 @@ import (
 	"os"
 	"path/filepath"
 	"time"
+
+	"github.com/Easy5GCore/EasyCore-HA/diag"
 )
 
 // Version is set at build time (-ldflags -X).
@@ -49,6 +51,8 @@ type Config struct {
 	// release public keys (default <Etc>/release-keys.d).
 	Releases    string
 	ReleaseKeys string
+	// DiagExec runs the diagnostics' programs; nil is the real runner (tests set a fake).
+	DiagExec diag.Exec
 }
 
 // Defaults fills what is empty.

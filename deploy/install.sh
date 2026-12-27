@@ -144,6 +144,20 @@ if [ ${#pkgs[@]} -gt 0 ]; then
 	# needrestart would offer to restart docker (and so the stack) and frr: never from here
 	apt-get update -q && NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${pkgs[@]}"
 fi
+
+# --- Diagnostics tools: the management API's /diag (ping, traceroute, dig, capture) runs these
+dpkgs=()
+command -v ping >/dev/null || dpkgs+=(iputils-ping)
+command -v traceroute >/dev/null || dpkgs+=(traceroute)
+command -v mtr >/dev/null || dpkgs+=(mtr-tiny)
+command -v dig >/dev/null || dpkgs+=(dnsutils)
+command -v tcpdump >/dev/null || dpkgs+=(tcpdump)
+if [ ${#dpkgs[@]} -gt 0 ] && command -v apt-get >/dev/null; then
+	say "installing the diagnostics tools ${dpkgs[*]}"
+	if ! { apt-get update -q && NEEDRESTART_SUSPEND=1 DEBIAN_FRONTEND=noninteractive apt-get install -y -q "${dpkgs[@]}"; }; then
+		say "the diagnostics tools could not be installed; /diag answers that a tool is missing"
+	fi
+fi
 DJ=/etc/docker/daemon.json
 if [ ! -e "$DJ" ]; then
 	# Host networking needs none of Docker's NAT or filter rules, and they can set the FORWARD policy to DROP.
