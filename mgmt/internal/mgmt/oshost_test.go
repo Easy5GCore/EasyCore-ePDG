@@ -229,7 +229,7 @@ func jobState(t *testing.T, o *osTest, id string) string {
 	return s
 }
 
-// PathSSHDForTest is oscfgx.PathSSHD.
+// PathSSHDForTest is oscfg.PathSSHD.
 const PathSSHDForTest = "/etc/ssh/sshd_config.d/50-easycore.conf"
 
 func context_WithTimeout(d time.Duration) (context.Context, context.CancelFunc) {

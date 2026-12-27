@@ -18,8 +18,6 @@ import (
 	"github.com/Easy5GCore/EasyCore-HA/diag"
 	"github.com/Easy5GCore/EasyCore-HA/hostjob"
 	"github.com/Easy5GCore/EasyCore-HA/oscfg"
-
-	"github.com/Easy5GCore/EasyCore-ePDG/mgmt/internal/oscfgx"
 )
 
 // Job kinds of the OS settings. The registry is closed: the API and the revert timer's process (easycore-epdg-api
@@ -207,21 +205,21 @@ func (a *mgmtArgs) Validate() error {
 }
 
 type firewallArgs struct {
-	oscfgx.Firewall
-	Base []oscfgx.BaseRule `json:"base"`
+	oscfg.Firewall
+	Base []oscfg.BaseRule `json:"base"`
 }
 
 func (a *firewallArgs) Validate() error { _, err := a.Firewall.Render(a.Base); return err }
 
-type accessArgs struct{ oscfgx.Access }
+type accessArgs struct{ oscfg.Access }
 
-type swapArgs struct{ oscfgx.Swap }
+type swapArgs struct{ oscfg.Swap }
 
-type sysctlArgs struct{ oscfgx.Sysctl }
+type sysctlArgs struct{ oscfg.Sysctl }
 
-type growArgs struct{ oscfgx.Grow }
+type growArgs struct{ oscfg.Grow }
 
-type logshipArgs struct{ oscfgx.LogShip }
+type logshipArgs struct{ oscfg.LogShip }
 
 type powerArgs struct {
 	Action string `json:"action"`
@@ -648,13 +646,13 @@ func (e *kindEnv) runFirewall(ctx context.Context, c *hostjob.Call) (json.RawMes
 	if err != nil {
 		return nil, err
 	}
-	err = e.transact(ctx, c, true, nil, []string{oscfgx.PathFirewall, oscfgx.PathFirewallUnit}, func() error {
+	err = e.transact(ctx, c, true, nil, []string{oscfg.PathFirewall, oscfg.PathFirewallUnit}, func() error {
 		for _, f := range files {
 			if err := e.h.WriteFile(f.Path, []byte(f.Content), os.FileMode(f.Mode)); err != nil {
 				return err
 			}
 		}
-		if out, err := e.run(ctx, "nft", "-c", "-f", oscfgx.PathFirewall); err != nil {
+		if out, err := e.run(ctx, "nft", "-c", "-f", oscfg.PathFirewall); err != nil {
 			return fmt.Errorf("nftables rejects the rules: %s", tail(out, 3))
 		}
 		return e.loadFirewall(ctx)
@@ -681,11 +679,11 @@ func (e *kindEnv) revertFirewall(ctx context.Context, c *hostjob.Call) error {
 	if err != nil {
 		return err
 	}
-	if _, rerr := e.h.ReadFile(oscfgx.PathFirewall); rerr != nil {
+	if _, rerr := e.h.ReadFile(oscfg.PathFirewall); rerr != nil {
 		// there was no firewall before: take the table away
-		_ = e.h.Remove(oscfgx.PathFirewallUnit)
+		_ = e.h.Remove(oscfg.PathFirewallUnit)
 		e.best(ctx, c, "systemctl", "disable", "--now", "easycore-firewall.service")
-		e.best(ctx, c, "nft", "delete", "table", "inet", oscfgx.FirewallTable)
+		e.best(ctx, c, "nft", "delete", "table", "inet", oscfg.FirewallTable)
 		e.best(ctx, c, "systemctl", "daemon-reload")
 	} else if sn != nil {
 		e.best(ctx, c, "systemctl", "daemon-reload")
@@ -736,13 +734,13 @@ func (e *kindEnv) runAccess(ctx context.Context, c *hostjob.Call) (json.RawMessa
 		return nil, err
 	}
 	type acct struct {
-		u      oscfgx.User
+		u      oscfg.User
 		home   string
 		exists bool
 	}
 	var accts []acct
 	extra := map[string]string{}
-	paths := []string{oscfgx.PathSSHD, pathSSHSocket}
+	paths := []string{oscfg.PathSSHD, pathSSHSocket}
 	for _, u := range a.Users {
 		h, ex := e.home(ctx, u.Name)
 		accts = append(accts, acct{u, h, ex})
@@ -756,7 +754,7 @@ func (e *kindEnv) runAccess(ctx context.Context, c *hostjob.Call) (json.RawMessa
 	}
 	err = e.transact(ctx, c, true, extra, paths, func() error {
 		for _, ac := range accts {
-			for _, cmd := range oscfgx.UserCmds(ac.u, ac.exists) {
+			for _, cmd := range oscfg.UserCmds(ac.u, ac.exists) {
 				if out, err := e.run(ctx, cmd.Argv...); err != nil && !strings.Contains(cmd.Argv[0], "gpasswd") {
 					return fmt.Errorf("%s: %s", strings.Join(cmd.Argv, " "), tail(out, 2))
 				}
@@ -793,7 +791,7 @@ func (e *kindEnv) reloadSSH(ctx context.Context, c *hostjob.Call, port int) erro
 	}
 	if socket {
 		if port != 0 {
-			conf := oscfgx.Header + "[Socket]\nListenStream=\nListenStream=" + strconv.Itoa(port) + "\n"
+			conf := oscfg.Header + "[Socket]\nListenStream=\nListenStream=" + strconv.Itoa(port) + "\n"
 			if err := e.h.WriteFile(pathSSHSocket, []byte(conf), 0o644); err != nil {
 				return err
 			}
@@ -853,7 +851,7 @@ func (e *kindEnv) commitAccess(ctx context.Context, c *hostjob.Call) error {
 // ---- swap, sysctl, storage, log shipping
 
 func (e *kindEnv) swapSizeMB(ctx context.Context) int {
-	out, err := e.run(ctx, "stat", "-c", "%s", oscfgx.SwapPath)
+	out, err := e.run(ctx, "stat", "-c", "%s", oscfg.SwapPath)
 	if err != nil {
 		return 0
 	}
@@ -877,14 +875,14 @@ func (e *kindEnv) runSwap(ctx context.Context, c *hostjob.Call) (json.RawMessage
 		}
 	}
 	if b, err := e.h.ReadFile(pathFstab); err == nil {
-		if next := oscfgx.EditFstab(string(b), a.Enabled); next != string(b) {
+		if next := oscfg.EditFstab(string(b), a.Enabled); next != string(b) {
 			if err := e.h.WriteFile(pathFstab, []byte(next), 0o644); err != nil {
 				return nil, err
 			}
 		}
 	}
 	if a.Swappiness != nil {
-		conf := fmt.Sprintf("%svm.swappiness = %d\n", oscfgx.Header, *a.Swappiness)
+		conf := fmt.Sprintf("%svm.swappiness = %d\n", oscfg.Header, *a.Swappiness)
 		if err := e.h.WriteFile(pathSwapSysctl, []byte(conf), 0o644); err != nil {
 			return nil, err
 		}

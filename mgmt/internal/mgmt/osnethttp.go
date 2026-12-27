@@ -10,8 +10,6 @@ import (
 	"strings"
 
 	"github.com/Easy5GCore/EasyCore-HA/oscfg"
-
-	"github.com/Easy5GCore/EasyCore-ePDG/mgmt/internal/oscfgx"
 )
 
 // ---- management NIC
@@ -242,20 +240,20 @@ func (s *Server) mgmtRevert(w http.ResponseWriter, r *http.Request, o *Owner) {
 // ---- firewall
 
 // firewallBase are the ports the kit itself needs: management (scoped mode limits these), the pair, the tunnels.
-func (s *Server) firewallBase() []oscfgx.BaseRule {
+func (s *Server) firewallBase() []oscfg.BaseRule {
 	site, _ := s.readSite()
 	_, mport, _, err := listenHostPort(s.envListen())
 	if err != nil {
 		mport = "8443"
 	}
-	tcp := func(name string, mgmt bool, ports ...string) oscfgx.BaseRule {
-		return oscfgx.BaseRule{Rule: oscfgx.Rule{Name: name, Proto: "tcp", Ports: ports}, Management: mgmt}
+	tcp := func(name string, mgmt bool, ports ...string) oscfg.BaseRule {
+		return oscfg.BaseRule{Rule: oscfg.Rule{Name: name, Proto: "tcp", Ports: ports}, Management: mgmt}
 	}
-	udp := func(name string, ports ...string) oscfgx.BaseRule {
-		return oscfgx.BaseRule{Rule: oscfgx.Rule{Name: name, Proto: "udp", Ports: ports}}
+	udp := func(name string, ports ...string) oscfg.BaseRule {
+		return oscfg.BaseRule{Rule: oscfg.Rule{Name: name, Proto: "udp", Ports: ports}}
 	}
 	sshPorts := []string{"22"}
-	var ac oscfgx.Access
+	var ac oscfg.Access
 	if s.os.env.loadState("access", &ac) && ac.SSH.Port != 0 && ac.SSH.Port != 22 {
 		sshPorts = append(sshPorts, strconv.Itoa(ac.SSH.Port))
 	}
@@ -271,17 +269,17 @@ func (s *Server) firewallBase() []oscfgx.BaseRule {
 			diam = o["diameter.listen_port"]
 		}
 	}
-	base := []oscfgx.BaseRule{
+	base := []oscfg.BaseRule{
 		tcp("management api", true, mport),
 		tcp("ssh", true, sshPorts...),
 		udp("dhcp client", "68"),
 		udp("ike", "500", "4500"),
-		{Rule: oscfgx.Rule{Name: "esp", Proto: "esp"}},
+		{Rule: oscfg.Rule{Name: "esp", Proto: "esp"}},
 		udp("gtp-c s2b", "2123"),
 		udp("gtp-u", "2152"),
 		tcp("diameter", false, diam),
 		tcp("epdg admin api", false, adminPort),
-		{Rule: oscfgx.Rule{Name: "ospf", Proto: "ospf"}},
+		{Rule: oscfg.Rule{Name: "ospf", Proto: "ospf"}},
 		udp("bfd", "3784", "4784"),
 	}
 	if site["NODE_ID"] != "" {
@@ -290,7 +288,7 @@ func (s *Server) firewallBase() []oscfgx.BaseRule {
 			wg = "51820"
 		}
 		base = append(base,
-			oscfgx.BaseRule{Rule: oscfgx.Rule{Name: "pair link"}, Iface: "ha0"},
+			oscfg.BaseRule{Rule: oscfg.Rule{Name: "pair link"}, Iface: "ha0"},
 			udp("pair wireguard", wg),
 			udp("ha heartbeat", "7843"),
 			tcp("ha file sync", false, "7845"),
@@ -300,29 +298,29 @@ func (s *Server) firewallBase() []oscfgx.BaseRule {
 	return base
 }
 
-func (s *Server) firewallState() oscfgx.Firewall {
-	var f oscfgx.Firewall
+func (s *Server) firewallState() oscfg.Firewall {
+	var f oscfg.Firewall
 	if !s.os.env.loadState("firewall", &f) {
-		f.Mode = oscfgx.FirewallOff
+		f.Mode = oscfg.FirewallOff
 	}
 	return f
 }
 
 func (s *Server) firewallGet(w http.ResponseWriter, r *http.Request, _ *Owner) {
-	_, errFile := s.host.ReadFile(oscfgx.PathFirewall)
+	_, errFile := s.host.ReadFile(oscfg.PathFirewall)
 	f := s.firewallState()
 	if f.ManagementFrom == nil {
 		f.ManagementFrom = []string{}
 	}
 	if f.Open == nil {
-		f.Open = []oscfgx.Rule{}
+		f.Open = []oscfg.Rule{}
 	}
 	s.json(w, 200, map[string]any{"mode": f.Mode, "management_from": f.ManagementFrom, "open": f.Open, "base": s.firewallBase(), "managed": errFile == nil,
-		"table": oscfgx.FirewallTable, "pending_confirm": s.pendingView(KindFirewall), "confirm_window_seconds": int(s.os.confirmWindow().Seconds())})
+		"table": oscfg.FirewallTable, "pending_confirm": s.pendingView(KindFirewall), "confirm_window_seconds": int(s.os.confirmWindow().Seconds())})
 }
 
 func (s *Server) firewallPut(w http.ResponseWriter, r *http.Request, _ *Owner) {
-	var in oscfgx.Firewall
+	var in oscfg.Firewall
 	if !s.decode(w, r, &in) {
 		return
 	}
@@ -336,7 +334,7 @@ func (s *Server) firewallPut(w http.ResponseWriter, r *http.Request, _ *Owner) {
 		return
 	}
 	// lock-out guard: a scoped firewall must still let the caller in
-	if in.Mode == oscfgx.FirewallScoped && !isLocal(r) {
+	if in.Mode == oscfg.FirewallScoped && !isLocal(r) {
 		if ca, err := netip.ParseAddr(clientIP(r)); err == nil && !covers(in.ManagementFrom, ca.Unmap()) {
 			s.problem(w, 422, "os.invalid", fmt.Sprintf("management_from must include the address you call from (%s), or the API would lock you out", ca.Unmap()))
 			return
@@ -348,10 +346,10 @@ func (s *Server) firewallPut(w http.ResponseWriter, r *http.Request, _ *Owner) {
 // ---- SSH access
 
 func (s *Server) accessGet(w http.ResponseWriter, r *http.Request, _ *Owner) {
-	var a oscfgx.Access
+	var a oscfg.Access
 	managed := s.os.env.loadState("access", &a)
 	if !managed {
-		a = oscfgx.Access{SSH: oscfgx.SSH{RootLogin: "prohibit-password"}}
+		a = oscfg.Access{SSH: oscfg.SSH{RootLogin: "prohibit-password"}}
 		if out, err := s.hrun(r.Context(), "sshd", "-T"); err == nil {
 			for _, l := range strings.Split(out, "\n") {
 				f := strings.Fields(l)
@@ -367,19 +365,19 @@ func (s *Server) accessGet(w http.ResponseWriter, r *http.Request, _ *Owner) {
 		}
 	}
 	if a.Users == nil {
-		a.Users = []oscfgx.User{}
+		a.Users = []oscfg.User{}
 	}
 	s.json(w, 200, map[string]any{"ssh": a.SSH, "users": a.Users, "managed": managed, "pending_confirm": s.pendingView(KindAccess),
 		"confirm_window_seconds": int(s.os.confirmWindow().Seconds())})
 }
 
 func (s *Server) accessPut(w http.ResponseWriter, r *http.Request, _ *Owner) {
-	var in oscfgx.Access
+	var in oscfg.Access
 	if !s.decode(w, r, &in) {
 		return
 	}
 	if in.Users == nil {
-		in.Users = []oscfgx.User{}
+		in.Users = []oscfg.User{}
 	}
 	if s.os.pending(KindAccess) != nil {
 		s.problem(w, 409, "access.pending", "an access change waits for its confirm: confirm or revert it first")
@@ -391,7 +389,7 @@ func (s *Server) accessPut(w http.ResponseWriter, r *http.Request, _ *Owner) {
 	}
 	// a port change must not be cut off by the firewall
 	if p := in.SSH.Port; p != 0 && p != 22 {
-		if fw := s.firewallState(); fw.Mode != oscfgx.FirewallOff && !openCovers(fw, p) {
+		if fw := s.firewallState(); fw.Mode != oscfg.FirewallOff && !openCovers(fw, p) {
 			s.problem(w, 422, "os.invalid", fmt.Sprintf("the firewall is on and has no rule for tcp %d: add one to the firewall's open list first", p))
 			return
 		}
@@ -399,7 +397,7 @@ func (s *Server) accessPut(w http.ResponseWriter, r *http.Request, _ *Owner) {
 	s.apply(w, r, KindAccess, "system.access", accessArgs{Access: in}, waitShort, map[string]any{"confirm": "POST /api/v1/system/access/confirm", "revert": "POST /api/v1/system/access/revert"})
 }
 
-func openCovers(fw oscfgx.Firewall, port int) bool {
+func openCovers(fw oscfg.Firewall, port int) bool {
 	for _, r := range fw.Open {
 		if r.Proto != "tcp" {
 			continue

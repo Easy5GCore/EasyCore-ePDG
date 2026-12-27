@@ -14,8 +14,6 @@ import (
 
 	"github.com/Easy5GCore/EasyCore-HA/hostjob"
 	"github.com/Easy5GCore/EasyCore-HA/oscfg"
-
-	"github.com/Easy5GCore/EasyCore-ePDG/mgmt/internal/oscfgx"
 )
 
 // The routes of the OS settings, all under /api/v1 and all owner-token. A change is a hostjob job run in this process
@@ -417,8 +415,8 @@ func (s *Server) storageGet(w http.ResponseWriter, r *http.Request, _ *Owner) {
 }
 
 // growPlan works out which partition holds / and the commands that grow it.
-func (s *Server) growPlan(ctx context.Context) (oscfgx.Grow, []string, error) {
-	var g oscfgx.Grow
+func (s *Server) growPlan(ctx context.Context) (oscfg.Grow, []string, error) {
+	var g oscfg.Grow
 	out, err := s.hrun(ctx, "findmnt", "-n", "-o", "SOURCE,FSTYPE", "/")
 	f := strings.Fields(out)
 	if err != nil || len(f) < 2 {
@@ -464,7 +462,7 @@ func (s *Server) swapView(ctx context.Context) map[string]any {
 	if mb := s.os.env.swapSizeMB(ctx); mb > 0 {
 		v["enabled"], v["size_mb"] = true, mb
 	}
-	var sw oscfgx.Swap
+	var sw oscfg.Swap
 	if s.os.env.loadState("swap", &sw) && sw.Swappiness != nil {
 		v["swappiness"] = *sw.Swappiness
 	}
@@ -479,7 +477,7 @@ func (s *Server) swapGet(w http.ResponseWriter, r *http.Request, _ *Owner) {
 }
 
 func (s *Server) swapPut(w http.ResponseWriter, r *http.Request, _ *Owner) {
-	var in oscfgx.Swap
+	var in oscfg.Swap
 	if !s.decode(w, r, &in) {
 		return
 	}
@@ -498,19 +496,19 @@ func (s *Server) swapPut(w http.ResponseWriter, r *http.Request, _ *Owner) {
 }
 
 func (s *Server) sysctlGet(w http.ResponseWriter, r *http.Request, _ *Owner) {
-	sc := oscfgx.Sysctl{Values: map[string]string{}}
-	if b, err := s.host.ReadFile(oscfgx.PathSysctl); err == nil {
+	sc := oscfg.Sysctl{Values: map[string]string{}}
+	if b, err := s.host.ReadFile(oscfg.PathSysctl); err == nil {
 		for _, l := range strings.Split(string(b), "\n") {
 			if k, v, ok := strings.Cut(l, "="); ok && !strings.HasPrefix(strings.TrimSpace(l), "#") {
 				sc.Values[strings.TrimSpace(k)] = strings.TrimSpace(v)
 			}
 		}
 	}
-	s.json(w, 200, map[string]any{"values": sc.Values, "path": oscfgx.PathSysctl, "fixed_file": "/etc/sysctl.d/90-easycore-epdg.conf"})
+	s.json(w, 200, map[string]any{"values": sc.Values, "path": oscfg.PathSysctl, "fixed_file": "/etc/sysctl.d/90-easycore-epdg.conf"})
 }
 
 func (s *Server) sysctlPut(w http.ResponseWriter, r *http.Request, _ *Owner) {
-	var in oscfgx.Sysctl
+	var in oscfg.Sysctl
 	if !s.decode(w, r, &in) {
 		return
 	}
@@ -585,21 +583,21 @@ func (s *Server) logFile(w http.ResponseWriter, r *http.Request, _ *Owner) {
 }
 
 func (s *Server) logDestGet(w http.ResponseWriter, r *http.Request, _ *Owner) {
-	var l oscfgx.LogShip
+	var l oscfg.LogShip
 	s.os.env.loadState("logship", &l)
 	if l.Destinations == nil {
-		l.Destinations = []oscfgx.LogDestination{}
+		l.Destinations = []oscfg.LogDestination{}
 	}
 	s.json(w, 200, l)
 }
 
 func (s *Server) logDestPut(w http.ResponseWriter, r *http.Request, _ *Owner) {
-	var in oscfgx.LogShip
+	var in oscfg.LogShip
 	if !s.decode(w, r, &in) {
 		return
 	}
 	if in.Destinations == nil {
-		in.Destinations = []oscfgx.LogDestination{}
+		in.Destinations = []oscfg.LogDestination{}
 	}
 	s.apply(w, r, KindLogShip, "logs.destinations", logshipArgs{LogShip: in}, waitShort, nil)
 }
