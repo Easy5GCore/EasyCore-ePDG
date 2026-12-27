@@ -1,5 +1,5 @@
-github.com/Easy5GCore/EasyCore-HA v0.5.3 h1:w5hlqeVHxvY3MC/ogDyy58Lo7C39mKvjdBuknz0TDRg=
-github.com/Easy5GCore/EasyCore-HA v0.5.3/go.mod h1:LHfGn2mTrhbERtXprFFtIVz9nFACIFV44pMzhkz1r/I=
+github.com/Easy5GCore/EasyCore-HA v0.5.4 h1:rZZtls6aCvCTmKaH2Js3qWSs+hsLboxrikAclCxwypI=
+github.com/Easy5GCore/EasyCore-HA v0.5.4/go.mod h1:LHfGn2mTrhbERtXprFFtIVz9nFACIFV44pMzhkz1r/I=
 golang.org/x/sys v0.51.0 h1:GiQbI5SIsPK6ijvHbEJTccHfVpu1NeUOzk2I0ojkU/s=
 golang.org/x/sys v0.51.0/go.mod h1:hNLxWAXmnKAxqDtdwIYC4bM9oQPEecfsnNMuSxOs3og=
 gopkg.in/check.v1 v0.0.0-20161208181325-20d25e280405 h1:yhCVgyC4o1eVCa2tZl7eS0r+SDo693bJlVdllGtEeKM=
