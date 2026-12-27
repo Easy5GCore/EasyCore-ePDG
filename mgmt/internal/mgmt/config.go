@@ -18,13 +18,15 @@ var Version = "dev"
 // Config is where the daemon finds the kit and keeps its state. The zero
 // value of each field takes the default (Defaults).
 type Config struct {
-	Listen   string // management address and port ("192.0.2.101:8443")
-	Kit      string // the checkout of EasyCore-ePDG whose deploy/*.sh are run
-	Etc      string // /etc/easycore-epdg: owner.json, offer.json, tls
-	State    string // /var/lib/easycore-epdg-api: jobs scratch, settings bases, pending revert
-	Prefix   string // /opt/epdg
-	Site     string // /etc/epdg/site.env
-	AuditLog string // /var/log/easycore-epdg/api-audit.jsonl
+	Listen string // management address and port ("192.0.2.101:8443")
+	Kit    string // the checkout of EasyCore-ePDG whose deploy/*.sh are run
+	Etc    string // /etc/easycore-epdg: owner.json, offer.json, tls
+	State  string // /var/lib/easycore-epdg-api: jobs scratch, settings bases, pending revert
+	Prefix string // /opt/epdg
+	Site   string // /etc/epdg/site.env
+	// NodeExporter is the URL of the host's node-exporter (default http://127.0.0.1:9100/metrics); tests point it at a stub.
+	NodeExporter string
+	AuditLog     string // /var/log/easycore-epdg/api-audit.jsonl
 	// ConfirmWindow is how long a network change waits for a confirm.
 	ConfirmWindow time.Duration
 	// LocalSock is the root-only unix socket that makes owner codes (default /run/easycore-epdg-api/local.sock).

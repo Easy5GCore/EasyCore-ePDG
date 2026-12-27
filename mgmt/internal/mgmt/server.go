@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"github.com/Easy5GCore/EasyCore-ePDG/mgmt/internal/alerts"
 	"io"
 	"log/slog"
 	"net/http"
@@ -36,6 +37,8 @@ type Server struct {
 	host   osHost
 	os     *osJobs
 	lmKick chan struct{}
+	// alerts remembers when each derived alert began (alerts_http.go).
+	alerts alerts.Tracker
 }
 
 // New makes a server. run nil runs commands on the host.
@@ -92,6 +95,8 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/v1/services/{name}/restart", own(s.restartService))
 	m.HandleFunc("POST /api/v1/services/{name}/{action}", own(s.unitAction))
 	m.HandleFunc("GET /api/v1/logs", own(s.logs))
+	m.HandleFunc("GET /api/v1/alerts/active", own(s.alertsActive))
+	m.HandleFunc("GET /api/v1/metrics/node", own(s.nodeMetrics))
 	m.HandleFunc("POST /api/v1/backups/full", own(s.backup))
 	m.HandleFunc("POST /api/v1/restore", own(s.restore))
 	m.HandleFunc("GET /api/v1/ha", own(s.haGet))
