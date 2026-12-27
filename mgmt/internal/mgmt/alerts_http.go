@@ -8,6 +8,7 @@ import (
 	"io"
 	"net/http"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -101,7 +102,30 @@ func (s *Server) diskUsage() []alerts.Disk {
 	return out
 }
 
+// errCounts keeps the log-derived counts for errCountsFor: EasyManager reads the
+// active alerts every 5 s, and reading the last 2000 log lines of every
+// container each time is wasted work for a 5-minute count.
+var errCounts struct {
+	sync.Mutex
+	at       time.Time
+	ike, swm int
+}
+
+const errCountsFor = 30 * time.Second
+
 func (s *Server) logErrorCounts(ctx context.Context, cs []containerView) (ike, swm int) {
+	errCounts.Lock()
+	if !errCounts.at.IsZero() && time.Since(errCounts.at) < errCountsFor {
+		ike, swm = errCounts.ike, errCounts.swm
+		errCounts.Unlock()
+		return ike, swm
+	}
+	errCounts.Unlock()
+	defer func() {
+		errCounts.Lock()
+		errCounts.at, errCounts.ike, errCounts.swm = time.Now(), ike, swm
+		errCounts.Unlock()
+	}()
 	ike, swm = -1, -1
 	since := "5m"
 	for _, c := range cs {
