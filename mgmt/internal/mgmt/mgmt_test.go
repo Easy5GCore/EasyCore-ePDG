@@ -504,3 +504,52 @@ func TestStandaloneRoleDocument(t *testing.T) {
 		t.Fatalf("a pair node answers the role itself: %d", rec.Code)
 	}
 }
+
+func TestApplyNetworkRerendersWithoutConfirm(t *testing.T) {
+	e := newEnv(t)
+	tok := e.claim(t)
+	// a first apply records the applied settings
+	_, b := e.do(t, "POST", "/api/v1/settings/apply", tok, applyIn{ConfirmNetwork: new(bool)})
+	var a struct {
+		JobID           string `json:"job_id"`
+		NetworkChanged  bool   `json:"network_changed"`
+		NetworkRerender bool   `json:"network_rerender"`
+		ConfirmArmed    bool   `json:"confirm_armed"`
+	}
+	_ = json.Unmarshal(b, &a)
+	if j := waitJob(t, e, tok, a.JobID); j.State != JobDone {
+		t.Fatalf("first apply: %+v", j)
+	}
+	count := func() int {
+		n := 0
+		for _, c := range e.run.calls {
+			if strings.HasSuffix(c.Name, "network.sh") {
+				n++
+			}
+		}
+		return n
+	}
+	// no key changed: network.sh is skipped
+	before := count()
+	_, b = e.do(t, "POST", "/api/v1/settings/apply", tok, applyIn{})
+	_ = json.Unmarshal(b, &a)
+	waitJob(t, e, tok, a.JobID)
+	if count() != before || a.NetworkChanged || a.NetworkRerender || a.ConfirmArmed {
+		t.Fatalf("an unchanged apply ran network.sh or armed a confirm: %+v (runs %d -> %d)", a, before, count())
+	}
+	// "network": true re-runs it, with nothing to confirm
+	c, b := e.do(t, "POST", "/api/v1/settings/apply", tok, applyIn{Network: true})
+	if c != 202 {
+		t.Fatalf("apply network: %d %s", c, b)
+	}
+	_ = json.Unmarshal(b, &a)
+	if j := waitJob(t, e, tok, a.JobID); j.State != JobDone {
+		t.Fatalf("network apply: %+v", j)
+	}
+	if count() != before+1 || a.NetworkChanged || !a.NetworkRerender || a.ConfirmArmed {
+		t.Fatalf("network re-render: %+v (runs %d -> %d)", a, before, count())
+	}
+	if c, _ := e.do(t, "POST", "/api/v1/settings/confirm", tok, nil); c != 404 {
+		t.Fatalf("a re-render armed a confirm: %d", c)
+	}
+}

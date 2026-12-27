@@ -488,6 +488,10 @@ type applyIn struct {
 	// Restart lists what a stack-settings change restarts on the active node of a pair ("epdg", "aaa"). On a
 	// standalone host install.sh restarts the stack itself when a rendered file changed.
 	Restart []string `json:"restart"`
+	// Network re-runs network.sh although no network key changed: it applies what a kit update renders
+	// differently (an FRR timer, a networkd option). network.sh writes only what differs and restarts FRR
+	// only when frr.conf changed. The settings are the same, so there is nothing to confirm or revert.
+	Network bool `json:"network"`
 }
 
 func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, _ *Owner) {
@@ -524,14 +528,14 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, _ *Owner)
 		title = "Show what applying the site settings would change"
 	}
 	j, err := s.jobs.Submit("settings.apply", title, func(ctx context.Context, jc *JobCtx) error {
-		return s.doApply(ctx, jc, raw, appliedRaw, ha, netChanged, in.DryRun, confirm, in.Restart)
+		return s.doApply(ctx, jc, raw, appliedRaw, ha, netChanged, in.Network, in.DryRun, confirm, in.Restart)
 	})
 	if err != nil {
 		s.problem(w, 429, "busy", err.Error())
 		return
 	}
-	s.audit.Write(AuditEntry{Action: "settings.apply", Target: j.ID, Result: "queued", Remote: clientIP(r), Detail: map[string]any{"dry_run": in.DryRun, "network_changed": netChanged}})
-	s.json(w, 202, map[string]any{"job_id": j.ID, "network_changed": netChanged, "confirm_armed": netChanged && confirm && !in.DryRun})
+	s.audit.Write(AuditEntry{Action: "settings.apply", Target: j.ID, Result: "queued", Remote: clientIP(r), Detail: map[string]any{"dry_run": in.DryRun, "network_changed": netChanged, "network": in.Network}})
+	s.json(w, 202, map[string]any{"job_id": j.ID, "network_changed": netChanged, "network_rerender": in.Network || netChanged, "confirm_armed": netChanged && confirm && !in.DryRun})
 }
 
 func (s *Server) kitCmd(script string, ha bool, extra ...string) Cmd {
@@ -553,7 +557,7 @@ func (s *Server) step(ctx context.Context, jc *JobCtx, title string, c Cmd) erro
 	return nil
 }
 
-func (s *Server) doApply(ctx context.Context, jc *JobCtx, siteRaw, prevApplied []byte, ha, netChanged, dry, confirm bool, restart []string) error {
+func (s *Server) doApply(ctx context.Context, jc *JobCtx, siteRaw, prevApplied []byte, ha, netChanged, rerender, dry, confirm bool, restart []string) error {
 	var dryArg []string
 	if dry {
 		dryArg = []string{"--dry-run"}
@@ -563,7 +567,7 @@ func (s *Server) doApply(ctx context.Context, jc *JobCtx, siteRaw, prevApplied [
 		s.armPending(prevApplied, ha)
 		armed = true
 	}
-	if netChanged || dry {
+	if netChanged || rerender || dry {
 		if err := s.step(ctx, jc, "network.sh: the host network", s.kitCmd("network.sh", ha, dryArg...)); err != nil {
 			return err
 		}

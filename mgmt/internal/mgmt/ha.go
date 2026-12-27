@@ -271,7 +271,7 @@ func (s *Server) haLeave(w http.ResponseWriter, r *http.Request, _ *Owner) {
 			if err != nil {
 				return err
 			}
-			return s.doApply(ctx, jc, raw, prev, false, true, false, false, nil)
+			return s.doApply(ctx, jc, raw, prev, false, true, false, false, false, nil)
 		})
 }
 
