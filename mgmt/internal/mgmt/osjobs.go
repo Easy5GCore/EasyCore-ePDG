@@ -15,6 +15,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Easy5GCore/EasyCore-HA/diag"
 	"github.com/Easy5GCore/EasyCore-HA/hostjob"
 	"github.com/Easy5GCore/EasyCore-HA/oscfg"
 )
@@ -28,6 +29,7 @@ type osJobs struct {
 	ex    *hostjob.Executor
 	sub   *hostjob.Submitter
 	store *hostjob.Store
+	diag  *diag.Manager
 }
 
 // binPath is the API binary the revert timer and the detached units run.
@@ -39,15 +41,21 @@ func (c Config) binPath() string {
 }
 
 func newOSJobs(cfg Config, h osHost, fsys hostjob.FS, sd hostjob.Systemd, clk hostjob.Clock) *osJobs {
-	env := &kindEnv{cfg: cfg, h: h, now: clk.Now}
+	env := &kindEnv{cfg: cfg, h: h, now: clk.Now, diag: cfg.diagConfig()}
 	reg := newRegistry(env)
 	dir := filepath.Join(cfg.State, "hostjobs")
 	_ = fsys.MkdirAll(dir, 0o700)
 	st := &hostjob.Store{FS: fsys, Dir: dir}
-	return &osJobs{env: env, reg: reg, store: st,
+	o := &osJobs{env: env, reg: reg, store: st,
 		ex: &hostjob.Executor{Product: "easycore-epdg", Store: st, Registry: reg, Systemd: sd, Clock: clk,
 			Command: []string{cfg.binPath(), "hostjob"}, AuditPath: filepath.Join(cfg.State, "hostjobs.jsonl")},
 		sub: &hostjob.Submitter{Store: st, Registry: reg, Clock: clk}}
+	// The diagnostics' manager shares the registry and the job files; this process is root, so it starts the jobs itself.
+	o.diag = &diag.Manager{Cfg: env.diag, Registry: reg, FS: fsys, Kick: func(_ context.Context, id string) error {
+		go func() { _ = o.ex.Dispatch(context.Background(), id) }()
+		return nil
+	}}
+	return o
 }
 
 // initOS wires the OS settings into the server (tests replace the host, file system, systemd and clock).

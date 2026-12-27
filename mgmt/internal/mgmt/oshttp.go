@@ -66,6 +66,7 @@ func (s *Server) osRoutes(m *http.ServeMux, own func(func(http.ResponseWriter, *
 	} {
 		m.HandleFunc(r.pat, own(r.f))
 	}
+	s.diagRoutes(m, own)
 }
 
 // wait times: how long a request waits for its job.

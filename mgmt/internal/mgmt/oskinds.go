@@ -15,6 +15,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/Easy5GCore/EasyCore-HA/diag"
 	"github.com/Easy5GCore/EasyCore-HA/hostjob"
 	"github.com/Easy5GCore/EasyCore-HA/oscfg"
 
@@ -56,9 +57,10 @@ var heldPackages = []string{"docker-ce*", "containerd.io", "frr*"}
 
 // kindEnv is what every kind runs against.
 type kindEnv struct {
-	cfg Config
-	h   osHost
-	now func() time.Time
+	cfg  Config
+	h    osHost
+	now  func() time.Time
+	diag *diag.Config
 }
 
 func (e *kindEnv) run(ctx context.Context, argv ...string) (string, error) {
@@ -256,6 +258,11 @@ func newRegistry(e *kindEnv) *hostjob.Registry {
 	reg(hostjob.Kind{Name: KindSysctl, Validate: hostjob.Typed[sysctlArgs](), Run: e.runSysctl, Timeout: time.Minute})
 	reg(hostjob.Kind{Name: KindGrow, Validate: hostjob.Typed[growArgs](), Run: e.runGrow, Timeout: 5 * time.Minute})
 	reg(hostjob.Kind{Name: KindLogShip, Validate: hostjob.Typed[logshipArgs](), Run: e.runLogShip, Timeout: time.Minute})
+	if e.diag != nil {
+		if err := diag.Register(r, e.diag); err != nil {
+			panic(err) // the kinds are static
+		}
+	}
 	reg(hostjob.Kind{Name: KindPower, Validate: hostjob.Typed[powerArgs](), Run: e.runPower, Timeout: 30 * time.Minute, Detach: true, Lock: hostjob.LockAll, Settle: e.settlePower})
 	return r
 }
