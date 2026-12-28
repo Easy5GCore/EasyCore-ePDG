@@ -15,6 +15,35 @@ import (
 type fakeIKE struct {
 	released []string
 	react    bool
+	accept   map[string]bool
+	relOpts  ikev2.AddrReleaseOpts
+	quiet    time.Duration
+	rtp      uint64
+}
+
+func (f *fakeIKE) SWuAddresses(q time.Duration, rtp uint64) []ikev2.SWuAddress {
+	f.quiet, f.rtp = q, rtp
+	return []ikev2.SWuAddress{
+		{Address: "192.0.2.30", Local: true, Accepting: f.accept["192.0.2.30"] || f.accept == nil, IKESAs: 12, Sessions: 12, Calls: 1, ActiveMedia: 1, Linked: []string{"192.0.2.40"}},
+		{Address: "192.0.2.40", Accepting: true},
+	}
+}
+func (f *fakeIKE) SetAccepting(addr string, accept bool) bool {
+	if addr != "192.0.2.30" && addr != "192.0.2.40" {
+		return false
+	}
+	if f.accept == nil {
+		f.accept = map[string]bool{}
+	}
+	f.accept[addr] = accept
+	return true
+}
+func (f *fakeIKE) ReleaseAddress(addr string, o ikev2.AddrReleaseOpts) (ikev2.AddrReleaseResult, bool) {
+	if addr != "192.0.2.30" {
+		return ikev2.AddrReleaseResult{}, false
+	}
+	f.relOpts = o
+	return ikev2.AddrReleaseResult{Released: 11, SkippedCalls: []string{"001010000000001"}, Failed: []string{}, DurationMS: 7}, true
 }
 
 func (f *fakeIKE) SAInfo(spiI uint64) (ikev2.SAInfo, bool) {
@@ -119,5 +148,60 @@ func TestStatusIdentity(t *testing.T) {
 		if !strings.Contains(b, want) {
 			t.Fatalf("missing %s in %s", want, b)
 		}
+	}
+}
+
+func TestSWuAddressesAPI(t *testing.T) {
+	mux, f := fullMux(t)
+	get := func(path string) *httptest.ResponseRecorder {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec
+	}
+	post := func(path, body string) *httptest.ResponseRecorder {
+		req := httptest.NewRequest(http.MethodPost, path, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec
+	}
+
+	rec := get("/api/v1/swu-addresses")
+	want := `{"address":"192.0.2.30","local":true,"accepting":true,"ike_sas":12,"sessions":12,"calls":1,"active_media":1,"linked_addresses":["192.0.2.40"],"init_dropped":0}`
+	if rec.Code != 200 || !strings.Contains(rec.Body.String(), want) || f.quiet != 30*time.Second || f.rtp != 8000 {
+		t.Fatalf("%d %s (quiet %v rtp %d)", rec.Code, rec.Body.String(), f.quiet, f.rtp)
+	}
+	get("/api/v1/swu-addresses?quiet_sec=10&rtp_bps=1000")
+	if f.quiet != 10*time.Second || f.rtp != 1000 {
+		t.Fatalf("query parameters not passed: %v %d", f.quiet, f.rtp)
+	}
+
+	if rec := post("/api/v1/swu-addresses/192.0.2.30/accept", `{"accept":false}`); rec.Code != 200 || !strings.Contains(rec.Body.String(), `"accepting":false`) || f.accept["192.0.2.30"] {
+		t.Fatalf("accept: %d %s", rec.Code, rec.Body.String())
+	}
+	if rec := get("/api/v1/status"); !strings.Contains(rec.Body.String(), `"swu_addresses":[{"address":"192.0.2.30","accepting":false}`) {
+		t.Fatalf("status: %s", rec.Body.String())
+	}
+	if rec := post("/api/v1/swu-addresses/192.0.2.99/accept", `{"accept":true}`); rec.Code != 404 {
+		t.Fatalf("unknown address accept: %d", rec.Code)
+	}
+
+	// contract defaults: an empty body releases with the reactivation cause, skipping calls
+	rec = post("/api/v1/swu-addresses/192.0.2.30/release", `{}`)
+	var out SWuReleaseResponse
+	if err := json.Unmarshal(rec.Body.Bytes(), &out); err != nil || rec.Code != 200 || out.Released != 11 || len(out.SkippedCalls) != 1 || out.Failed == nil {
+		t.Fatalf("release: %d %s", rec.Code, rec.Body.String())
+	}
+	o := f.relOpts
+	if !o.Reactivation || !o.SkipCalls || o.Quiet != 30*time.Second || o.RTPBps != 8000 || o.Parallel != 32 || o.Deadline != 2500*time.Millisecond {
+		t.Fatalf("defaults: %+v", o)
+	}
+	post("/api/v1/swu-addresses/192.0.2.30/release", `{"cause":"none","skip_calls":false,"quiet_sec":5,"rtp_bps":1,"parallel":4,"deadline_ms":900}`)
+	o = f.relOpts
+	if o.Reactivation || o.SkipCalls || o.Quiet != 5*time.Second || o.RTPBps != 1 || o.Parallel != 4 || o.Deadline != 900*time.Millisecond {
+		t.Fatalf("explicit: %+v", o)
+	}
+	if rec := post("/api/v1/swu-addresses/192.0.2.99/release", `{}`); rec.Code != 404 {
+		t.Fatalf("unknown address release: %d", rec.Code)
 	}
 }
