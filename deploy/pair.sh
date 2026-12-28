@@ -311,7 +311,10 @@ cleanup:
   xfrm_interface: vc-xfrm0
   flush_xfrm: true
   route_protocol: 100
-restart_counter: /var/lib/epdg/state/restart-counter
+# The GTPv2-C Restart Counter. S2b on the service address (S2B_SOURCE=service): one GTP peer for the PGW, so a
+# promotion sets this node's counter above both nodes' (max + 32). S2b on the node addresses (S2B_SOURCE=node):
+# each node is its own peer and keeps its own counter (empty: the controller leaves it alone).
+restart_counter: $(if [ "$S2B_SOURCE" = node ]; then echo '""'; else echo /var/lib/epdg/state/restart-counter; fi)
 sync:
   paths: [/etc/default/easycore-epdg, $PREFIX/compose.yml, $PREFIX/compose.ha.yml]
   trees: [$PREFIX/epdg, $PREFIX/aaa, $PREFIX/certs]
@@ -324,6 +327,7 @@ cmd_render() {
 	need_ipv4 EPDG_IP AAA_IP TRANSIT_GW
 	check_pair_site
 	check_wg_pub
+	node_vars # checks S2B_SOURCE and SWM_IDENTITY
 	local tag dist
 	tag=$(pin EASYCORE_HA_TAG)
 	dist=${DIST:-$STATE/easycore-ha-$tag}

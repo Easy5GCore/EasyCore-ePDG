@@ -61,6 +61,8 @@ var Fields = []Field{
 	{Key: "SERVICE_IPS_EXTRA", Group: "network", Kind: "ipv4list", Label: "Extra Service Addresses", Help: "More service /32s on svc0; they float with the pair.", Network: true},
 	{Key: "NODE_LOOPBACK", Group: "network", Kind: "ipv4", Label: "Node Loopback", Help: "This node's own /32, announced into OSPF. Required on a pair node.", PerNode: true, Network: true},
 	{Key: "WIFI_ROUTES", Group: "network", Kind: "cidrlist", Label: "Wi-Fi Routes", Help: "The phones' Wi-Fi networks, reached through the transit gateway.", Network: true},
+	{Key: "S2B_SOURCE", Group: "service", Kind: "enum", Enum: []string{"service", "node"}, Label: "S2b Source Address", Help: "service: S2b GTP-C and GTP-U on the ePDG service address. node: on this node's loopback, so each node of a pair is its own GTP peer of the core's SMF; the core must accept the node addresses first (EasyOpen5GS plan ims.epdg_nodes). The same on both nodes, set once both run this release.", Default: "service"},
+	{Key: "SWM_IDENTITY", Group: "service", Kind: "enum", Enum: []string{"shared", "node"}, Label: "SWm Identity", Help: "shared: one SWm Origin-Host for the pair. node: epdg-a and epdg-b, each node its own Diameter peer of the AAA (a pair only). The same on both nodes, set once both run this release.", Default: "shared"},
 	{Key: "NODE_ID", Group: "pair", Kind: "enum", Enum: []string{"a", "b"}, Label: "Node Letter", Help: "Set on a pair node only.", PerNode: true},
 	{Key: "MGMT_IP", Group: "pair", Kind: "ipv4", Label: "Management Address", PerNode: true},
 	{Key: "LINK_IP", Group: "pair", Kind: "ipv4", Label: "Pair Link Address (ha0)", PerNode: true},
@@ -233,6 +235,12 @@ func validateSite(vals map[string]string) []string {
 		if dead <= hello {
 			errs = append(errs, fmt.Sprintf("OSPF_DEAD (%d) must be longer than OSPF_HELLO (%d); the defaults are 40 and 10", dead, hello))
 		}
+	}
+	if vals["SWM_IDENTITY"] == "node" && vals["NODE_ID"] == "" {
+		errs = append(errs, "SWM_IDENTITY node is for a pair node (NODE_ID set)")
+	}
+	if vals["S2B_SOURCE"] == "node" && vals["NODE_LOOPBACK"] == "" {
+		errs = append(errs, "S2B_SOURCE node needs NODE_LOOPBACK, the node's own address")
 	}
 	if vals["NODE_ID"] != "" {
 		for _, k := range []string{"MGMT_IP", "TRANSIT_IP", "NODE_LOOPBACK", "LINK_IP", "UPSTREAM_RID", "PEER_NODE_NAME", "PEER_MGMT_IP", "PEER_TRANSIT_IP", "PEER_LOOPBACK", "PEER_LINK_IP"} {

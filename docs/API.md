@@ -113,9 +113,27 @@ curl -s http://localhost:8080/api/v1/status
   "version": "0.3.0d",
   "build_date": "2026-06-18T05:31:57Z",
   "uptime_seconds": 459,
-  "active_clients": 1
+  "active_clients": 1,
+  "identity": {
+    "node": "a",
+    "node_address": "192.0.2.11",
+    "swm_origin_host": "epdg-a.epc.mnc001.mcc001.3gppnetwork.org",
+    "s2b_local_gtpc": "192.0.2.11",
+    "s2b_local_gtpu": "192.0.2.11",
+    "gtpc_hold_address": "192.0.2.10",
+    "gtpu_hold_address": "192.0.2.10",
+    "ike_listen_addresses": ["192.0.2.10"]
+  },
+  "swm_origin_state_id": 1767225600
 }
 ```
+
+`identity` (EasyCore) is what the ePDG resolved at start: `node` and `node_address` are its entry in `epdg.nodes`
+(absent when there is none, or none on this host; `note` then says why a per-node setting was not applied),
+`swm_origin_host` the SWm Origin-Host in use, `s2b_local_gtpc`/`s2b_local_gtpu` the S2b addresses in use,
+`gtpc_hold_address`/`gtpu_hold_address` the address UDP 2123/2152 are held on (bound, what arrives is discarded;
+see `gtp.hold_address`), and `ike_listen_addresses` the SWu addresses IKE listens on. `swm_origin_state_id` is the
+SWm Origin-State-Id of this process: it changes only when the process restarts (RFC 6733 8.16).
 
 ### GET /clients
 
@@ -498,6 +516,7 @@ is gone), recorded per IKE SA and dropped with it:
 | `ue_liveness_count`, `last_ue_liveness` | The empty ones: the phone's own DPD, and when the last one came |
 | `ue_liveness_min_interval_ms`, `ue_liveness_avg_interval_ms` | Gaps between the empty ones |
 | `duplicate_requests` | Retransmitted requests (IKE_SA_INIT, IKE_AUTH, INFORMATIONAL) |
+| `local_addr` | The ePDG's SWu address of this IKE SA: the one the phone connected to, used for the IKE replies, the ePDG's own requests and the ESP SAs (EasyCore, `ikev2.listen_addrs`) |
 
 One Info log line per IKE SA ("UE IKE capabilities") carries the capability set.
 

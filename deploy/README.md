@@ -78,7 +78,7 @@ What `install.sh` writes:
 
 A file you edited by hand is never overwritten: `install.sh` keeps it and writes the new version next to it as
 `<file>.new` (it compares with the copy it installed last, under `/opt/epdg/.base`). `install.sh --dry-run`
-shows what would change and touches nothing.
+shows what would change and touches nothing; `install.sh --print` prints the rendered files (no root needed).
 
 ## Before you start
 
@@ -199,6 +199,44 @@ the same either way.
 Allow UDP `WG_PORT` between the transit addresses, and the controller's ports on the pair link
 (`packaging/epdg/README.md` in EasyCore-HA lists them). `--dry-run` works on every `pair.sh` command.
 
+### Per-node identity (S2b and SWm)
+
+By default the pair has one identity: S2b GTP-C and GTP-U from `EPDG_IP` and one SWm Origin-Host. Two site keys give
+each node its own; set the same value on both nodes, and only once both run this release (an older kit refuses an
+unknown site key).
+
+| Site key | Default | What the kit renders |
+| --- | --- | --- |
+| `S2B_SOURCE` | `service` | `node` on a pair: `gtp.s2b_from_node: true` and `gtp.hold_address: EPDG_IP` in the synced `epdg.yaml`, so each node's ePDG uses its own `NODE_LOOPBACK` for S2b and keeps UDP 2123/2152 on `EPDG_IP` bound (what arrives is discarded); and `restart_counter: ""` in the controller's `/etc/epdg/ha/epdg.yaml`, so each node keeps its own GTP Restart Counter (it is its own GTP peer). On a single node: `local_gtpc`/`local_gtpu` = `NODE_LOOPBACK` |
+| `SWM_IDENTITY` | `shared` | `node` (a pair only): `swm.origin_host_per_node: true`, Origin-Host `epdg-a.epc...` and `epdg-b.epc...` |
+
+On a pair node the synced `epdg.yaml` always carries `epdg.nodes: "a=<A loopback> b=<B loopback>"` (from
+`NODE_LOOPBACK`, `PEER_LOOPBACK` and `NODE_ID`; the same on both nodes), and each ePDG finds its own entry by the
+address on its host. `GET /api/v1/status` (`identity`) shows what it resolved. `local_gtpc`, `local_gtpu` and the
+controller's listener checks stay on `EPDG_IP`, so every mix of old and new daemon, file and controller configuration
+stays healthy: an old daemon ignores the new keys and uses `EPDG_IP`; a new daemon on node addresses still holds
+`EPDG_IP`'s GTP ports for the checks, but only once its real S2b and GTP-U sockets are up.
+
+Switching a live pair to node addresses, with no drop beyond one ordinary Make Active (at a quiet moment):
+
+1. **The core first.** The core must accept S2b from the node addresses: in the EasyOpen5GS plan set
+   `ims.epdg_nodes` to the two node loopbacks and deploy the core (its firewall sets and DNS ACL take the union with
+   the ePDG service address; nothing else changes). With the SMF's S2b options of the active-active work
+   (`replace_cross_peer`, `peer_restart_cleanup`, `path_failure_hold`), enable them too.
+2. **The active node, then the standby.** Set `S2B_SOURCE=node` (and `SWM_IDENTITY=node` if wanted) in the site file
+   (`PUT /api/v1/settings`) and apply with no restart (`POST /api/v1/settings/apply` with `"restart": []`). The active
+   node first: its `epdg.yaml` is the one the file sync copies, so the standby's own render then matches it. The
+   active ePDG keeps running with what it read at start (S2b on `EPDG_IP`); its controller is stale (`config`) and is not
+   restarted while active. The standby's controller is restarted by the API within 15 s.
+3. **Check the standby:** `GET /api/v1/ha` shows no `stale_reason`, and its `epdg.yaml` has `s2b_from_node: true`.
+4. **Make Active** to the standby. Its ePDG starts with S2b on its own loopback (`GET /api/v1/status` `identity`:
+   `s2b_local_gtpc` = its `NODE_LOOPBACK`, `gtpc_hold_address` = `EPDG_IP`); the phones re-attach through it as on
+   any switchover. The old active node is now the standby; its controller refreshes within 15 s.
+5. Later switchovers each start the ePDG on that node's own address.
+
+Back to the service address: the same steps with `S2B_SOURCE=service` (the controller's checks never change, so either
+order of daemon and controller is healthy).
+
 ### Pairing by API
 
 Every step above has a call on the [management API](#management-api), run by the same scripts. EasyManager's
@@ -308,6 +346,12 @@ and `pair.sh controller` it runs `pair.sh render`, which rewrites the controller
 controller keeps what it read at start, so `GET /api/v1/ha` reports it as stale, with `controller.stale_reason`:
 `binary` (the installed binary was replaced) or `config` (`/etc/epdg/ha/epdg.yaml` was written after the process
 started). A stale controller is restarted by the API on a standby node within 15 seconds, never on the active one.
+
+This release adds per-node identity (see [Per-node identity](#per-node-identity-s2b-and-swm)): every new `epdg.yaml` key
+is in a section an older daemon reads and ignores (only an unknown section stops it), and with the site keys at their
+defaults the ePDG behaves as before (S2b and SWm identity unchanged; `epdg.nodes` alone changes nothing). The SWm
+Origin-State-Id is now fixed per process; the new AAA image (patch `0002`) uses it to tell an ePDG restart from a
+reconnect. Set the new site keys only after both nodes are upgraded.
 
 The admin API moved to the loopback address in one release, and an upgrade runs across mixed versions (the active node
 keeps its old daemon until Make Active; a node's controller still has the old `/etc/epdg/ha/epdg.yaml` until it is

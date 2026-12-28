@@ -3,7 +3,7 @@
 # (vectorcore-aaa, vendored in deploy/aaa), as Docker images built here, with their configs rendered from the
 # site file.
 #
-#   sudo deploy/install.sh [--site FILE] [--ha] [--rebuild] [--dry-run]
+#   sudo deploy/install.sh [--site FILE] [--ha] [--rebuild] [--dry-run | --print]
 #   sudo deploy/install.sh [--site FILE] [--ha] --restore BACKUP [--passphrase-file F | --identity F] [--force]
 #
 #   --site FILE  the host's settings (default /etc/epdg/site.env; start from deploy/site.env.example)
@@ -12,6 +12,7 @@
 #   --rebuild    build the images even when their tags exist
 #   --dry-run    render the files into a temporary directory and show how they differ from the installed
 #                ones; build, write and start nothing
+#   --print      as --dry-run, but print the rendered files (no root needed)
 #   --restore F  put back the files of a backup made by deploy/backup.sh (decrypt it, check every checksum,
 #                keep what you edited by hand), then install as above; see deploy/README.md "Backup and restore"
 #   --passphrase-file F | --identity F   how to decrypt the backup (a passphrase file, or an age identity file)
@@ -33,13 +34,14 @@ D=$ROOT/deploy
 PREFIX=${PREFIX:-/opt/epdg}
 PROJECT=${EPDG_PROJECT:-epdg}
 SITE=/etc/epdg/site.env
-NOAPI=0 HA=0 REBUILD=0 DRY=0 RESTORE='' RPASS='' RIDENT='' FORCE=0 NODE_WANT='' PRESEED=''
+NOAPI=0 HA=0 REBUILD=0 DRY=0 PRINT=0 RESTORE='' RPASS='' RIDENT='' FORCE=0 NODE_WANT='' PRESEED=''
 while [ $# -gt 0 ]; do
 	case $1 in
 	--site) SITE=${2:?--site needs a file}; shift 2 ;;
 	--ha) HA=1; shift ;;
 	--rebuild) REBUILD=1; shift ;;
 	--dry-run) DRY=1; shift ;;
+	--print) DRY=1 PRINT=1; shift ;;
 	--no-api) NOAPI=1; shift ;;
 	--owner-preseed) PRESEED=${2:?--owner-preseed needs the preseed file}; shift 2 ;;
 	--release-owner) RELEASE_OWNER=1; shift ;;
@@ -77,6 +79,7 @@ ip link show dev "$XDP_IF" >/dev/null 2>&1 || [ "$DRY" = 1 ] || die "XDP_IF $XDP
 MNC3=$(printf '%03d' "$((10#$MNC))")
 MNC_LENGTH=${#MNC}
 FQDN=epdg.epc.mnc$MNC3.mcc$MCC.pub.3gppnetwork.org
+node_vars
 
 # --- the images: the ePDG at this checkout's commit, the AAA at its vendored pin
 kit_revs
@@ -91,6 +94,8 @@ render() { # render <template> <out>
 	sed -e "s|@EPDG_IP@|$EPDG_IP|g" -e "s|@AAA_IP@|$AAA_IP|g" -e "s|@PGW_GTPC_IP@|$PGW_GTPC_IP|g" \
 		-e "s|@MCC@|$MCC|g" -e "s|@MNC@|$MNC|g" -e "s|@MNC3@|$MNC3|g" -e "s|@MNC_LENGTH@|$MNC_LENGTH|g" \
 		-e "s|@XDP_IF@|$XDP_IF|g" -e "s|@XDP_MODE@|$XDP_MODE|g" \
+		-e "s|@EPDG_NODES@|$EPDG_NODES|g" -e "s|@S2B_IP@|$S2B_IP|g" -e "s|@S2B_FROM_NODE@|$S2B_FROM_NODE|g" \
+		-e "s|@GTP_HOLD@|$GTP_HOLD|g" -e "s|@SWM_PER_NODE@|$SWM_PER_NODE|g" \
 		-e "s|@EPDG_IMAGE@|$EPDG_IMAGE|g" -e "s|@AAA_IMAGE@|$AAA_IMAGE|g" \
 		-e "s|@PREFIX@|$PREFIX|g" -e "s|@PROJECT@|$PROJECT|g" "$1" >"$2"
 	if grep -n '@[A-Z0-9_]*@' "$2" >&2; then die "unfilled value in $(basename "$1")"; fi
@@ -128,6 +133,7 @@ else
 fi
 
 if [ "$DRY" = 1 ]; then
+	if [ "$PRINT" = 1 ]; then print_files; exit 0; fi
 	say "dry run: ePDG $EPDG_IMAGE, AAA $AAA_IMAGE, $FQDN"
 	report_files
 	exit 0

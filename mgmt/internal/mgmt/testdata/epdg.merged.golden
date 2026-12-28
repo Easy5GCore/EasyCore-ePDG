@@ -11,6 +11,10 @@ epdg:
   mcc: "001"
   mnc: "01"
   mnc_length: 2
+  # HA pair: both nodes' own addresses (the node loopbacks). This file is the same on both nodes; each ePDG finds
+  # its entry by the address on its host. Used by swm.origin_host_per_node and gtp.s2b_from_node (site file
+  # SWM_IDENTITY and S2B_SOURCE). Empty on a single node.
+  nodes: ""
 
 logging:
   level: debug
@@ -54,12 +58,19 @@ swm:
   destination_realm: epc.mnc001.mcc001.3gppnetwork.org
   watchdog_interval_seconds: 30
   watchdog_timeout_seconds: 10
+  # HA pair, SWM_IDENTITY=node: each node is its own SWm peer, Origin-Host epdg-<node>.epc...
+  origin_host_per_node: false
   destination_host: aaa.example
 
 gtp:
   restart_counter_file: /var/lib/epdg/state/restart-counter
   local_gtpc: 203.0.113.10
   local_gtpu: 203.0.113.10
+  # HA pair, S2B_SOURCE=node: S2b GTP-C and GTP-U on this node's own address (epdg.nodes) instead of local_gtpc and
+  # local_gtpu, so each node is its own GTP peer of the PGW; UDP 2123/2152 on the service address are then held
+  # (bound, whatever arrives is discarded) for the HA controller's listener checks.
+  s2b_from_node: false
+  hold_address: ""
   local_port: 2152
   pgw_gtpc: 198.51.100.37
   mtu: 1300

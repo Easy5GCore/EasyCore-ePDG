@@ -280,6 +280,7 @@ The config file uses a simple `section: / key: value` format. An annotated examp
 | `mcc` | yes | Mobile Country Code (3 digits) |
 | `mnc` | yes | Mobile Network Code (2–3 digits) |
 | `mnc_length` | yes | `2` or `3` |
+| `nodes` | | EasyCore, HA pair: both nodes' own addresses, `a=<addr> b=<addr>` (space separated, id 1 to 8 of `a-z0-9`). The file is the same on both nodes; each ePDG finds its entry as the address on its host. Used by `swm.origin_host_per_node` and `gtp.s2b_from_node`; with no entry (or two) on the host those stay off and `GET /api/v1/status` `identity.note` says why. Empty (default): no node identity |
 
 ### `logging` — Log output
 
@@ -294,6 +295,7 @@ The config file uses a simple `section: / key: value` format. An annotated examp
 | Key | Default | Required | Description |
 |---|---|---|---|
 | `listen_addr` | `0.0.0.0` | | IPv4 address to bind IKEv2 on ports 500 and 4500 |
+| `listen_addrs` | (empty) | | EasyCore, several SWu addresses, space separated: replaces `listen_addr` with one 500/4500 socket pair per address, each bound with `IP_FREEBIND` (an address not yet on the host is served once it arrives). An IKE SA answers, sends its own requests (DPD, MOBIKE checks, Delete) and installs its ESP SAs from the address the UE reached; the per-SA data shows it (`ike_caps.local_addr`). Empty: `listen_addr` alone, as before |
 | `listen_addr_v6` | (disabled) | | IPv6 address to additionally bind (e.g. `::`). Empty/absent = IPv6 disabled; IPv4 behavior is unaffected either way |
 | `listen_ifname` | | | Restrict to a specific network interface by name |
 | `cert_file` | | **yes** | Path to the ePDG X.509 certificate (PEM). Startup fails without it |
@@ -321,6 +323,11 @@ The config file uses a simple `section: / key: value` format. An annotated examp
 | `destination_realm` | yes | Diameter Destination-Realm |
 | `watchdog_interval_seconds` | | DWR send interval (default `30`) |
 | `watchdog_timeout_seconds` | | DWR response timeout (default `10`) |
+| `origin_host_per_node` | | EasyCore, HA pair: with this node found in `epdg.nodes`, the node id goes after the first label of `origin_host` (`epdg.epc...` becomes `epdg-a.epc...`), so each node is its own Diameter peer (default `false`) |
+
+The CER's Origin-State-Id is set once per process start and kept across reconnects (RFC 6733 §8.16), so the AAA can
+tell a reconnect from a restart. Reconnects back off from 1 s, doubling to 30 s, each wait drawn between half and the
+whole of it; a connection that stayed up 30 s resets it.
 
 ### `gtp` — GTPv2-C control plane and GTP-U dataplane
 
@@ -336,6 +343,8 @@ The config file uses a simple `section: / key: value` format. An annotated examp
 | `max_sequence` | | GTPv2-C sequence cap. Set `8388607` for Cisco StarOS (StarOS defect: rejects sequences with bit 23 set) |
 | `echo_interval_seconds` | `60` | GTPv2-C Echo Request to each PGW with sessions (minimum 60, TS 23.007 §20.1). A Restart Counter that differs from the one the sessions were set up with means the PGW restarted: its PDN connections are released, the UEs get IKE Delete and SWm STR is sent, no Delete Session goes to the PGW (TS 23.007 §17B.1A.1). `0` disables |
 | `restart_counter_file` | empty | State file for the GTPv2-C Restart Counter (decimal 0-255). At start the ePDG reads it (missing or unreadable counts as 0), adds 1 modulo 256, writes it back durably and sends that value in every S2b Recovery IE (TS 29.274 §8.5), so the PGW drops sessions of the previous instance. An HA controller may write a higher value before start; the +1 applies to it. Empty keeps the counter at 0. GTP-U Echo is unchanged |
+| `s2b_from_node` | `false` | EasyCore, HA pair: with this node found in `epdg.nodes`, S2b GTP-C and GTP-U use the node's own address instead of `local_gtpc` and `local_gtpu`, so each node is its own GTP peer of the PGW. `local_gtpc`/`local_gtpu` stay what a daemon of the previous release (which ignores this key) uses |
+| `hold_address` | empty | EasyCore: UDP 2123 and 2152 are also bound on this address, and whatever arrives there is discarded, when S2b runs on another address (opened only after S2b and GTP-U are up). It keeps an HA controller's listener checks on the service address true, and a PGW that still sends to the old address sees the path fail and cleans up. Not bound when it is S2b's own address |
 | `release_on_error_indication` | `true` | A GTP-U Error Indication from the PGW for the TEID of a live session (TS 29.281 §7.3.1) releases that PDN connection like a PGW restart does (IKE Delete to the UE, SWm STR, no Delete Session to the PGW). Only accepted from the session's PGW GTP-U address; repeated Error Indications for one session within 30 s trigger one release. `false` only logs them |
 
 ### `pgw_discovery` — DNS-based PGW discovery (3GPP TS 29.303)

@@ -84,6 +84,7 @@ var EPDGFields = []SField{
 	ft("epdg.mcc", "Identity", "MCC", "Home PLMN country code, 3 digits. The kit takes it from the site file (Settings).", "").req().der(),
 	ft("epdg.mnc", "Identity", "MNC", "Home PLMN network code, 2 or 3 digits. The kit takes it from the site file (Settings).", "").req().der(),
 	fe("epdg.mnc_length", "Identity", "MNC Length", "Digits of the MNC: 2 or 3.", "", "2", "3").req().der(),
+	ft("epdg.nodes", "Identity", "Pair Nodes", "HA pair: both nodes' own addresses (node loopbacks), a=<address> b=<address>. The file is the same on both nodes; each ePDG finds its entry by the address on its host. The kit writes it on a pair node from NODE_LOOPBACK and PEER_LOOPBACK.", "").opt().der(),
 
 	fe("logging.level", "Logging", "Log Level", "How much the ePDG logs. debug is very chatty: it logs per packet decisions.", "info", "debug", "info", "warn", "error").req(),
 	ft("logging.file", "Logging", "Log File", "The log file inside the container (the kit maps it to the host's log directory).", "/var/log/vectorcore/epdg/epdg.log").opt(),
@@ -96,6 +97,7 @@ var EPDGFields = []SField{
 	fb("api.metrics_imsi_label", "Admin API", "IMSI Label On Metrics", "Adds an imsi label to the per-session metrics: one time series per subscriber. Off by default; a large population makes Prometheus heavy.", "false"),
 
 	fa("ikev2.listen_addr", "IKEv2", "Listen Address", "The address of the IKEv2 listeners (UDP 500 and 4500). The kit binds the ePDG service address.", "0.0.0.0").req(),
+	ft("ikev2.listen_addrs", "IKEv2", "Listen Addresses (Several)", "Several SWu addresses, space separated: one UDP 500/4500 socket pair each (bound even before the address is on the host), and each tunnel answers and sends its ESP from the address the phone reached. Replaces Listen Address when set; list the ePDG service address too. Empty: Listen Address alone.", "").opt(),
 	fa("ikev2.listen_addr_v6", "IKEv2", "Listen Address (IPv6)", "An IPv6 address to listen on as well; empty keeps IPv4 only. :: listens on every IPv6 address.", "").opt(),
 	ft("ikev2.listen_ifname", "IKEv2", "Listen Interface", "Restrict listening to one interface; empty listens on the address only.", "").opt(),
 	ft("ikev2.cert_file", "IKEv2", "Certificate File", "The ePDG's X.509 certificate (PEM) inside the container. Made by the kit (Certificates).", ""),
@@ -119,6 +121,7 @@ var EPDGFields = []SField{
 	ft("swm.destination_realm", "SWm (Diameter To The AAA)", "Destination Realm", "The realm the SWm requests are routed to.", "").req().der(),
 	fi("swm.watchdog_interval_seconds", "SWm (Diameter To The AAA)", "Watchdog Interval (s)", "Seconds between Device-Watchdog requests on the SWm connection.", "30", 1, 3600).req(),
 	fi("swm.watchdog_timeout_seconds", "SWm (Diameter To The AAA)", "Watchdog Timeout (s)", "Seconds to wait for a Device-Watchdog answer.", "10", 1, 3600).req(),
+	fb("swm.origin_host_per_node", "SWm (Diameter To The AAA)", "Origin Host Per Node", "HA pair: the node's letter goes after the first label of the Origin Host (epdg-a.epc..., epdg-b.epc...), so each node is its own Diameter peer of the AAA. The kit sets it from the site file's SWM_IDENTITY.", "false").der(),
 
 	fa("gtp.local_gtpc", "S2b (GTP To The PGW)", "Local GTP-C Address", "The address of the ePDG's GTP-C (UDP 2123).", "").req().der(),
 	fa("gtp.local_gtpu", "S2b (GTP To The PGW)", "Local GTP-U Address", "The address of the ePDG's GTP-U (UDP 2152).", "").req().der(),
@@ -131,6 +134,8 @@ var EPDGFields = []SField{
 	fi("gtp.max_sequence", "S2b (GTP To The PGW)", "Max GTP-C Sequence", "Caps the GTPv2-C sequence number. 0 uses the full 24-bit range; 8388607 is for Cisco StarOS qvpc-si interop.", "0", 0, 16777215),
 	fi("gtp.echo_interval_seconds", "S2b (GTP To The PGW)", "GTP-C Echo Interval (s)", "Echo Request per PGW with sessions, to notice a PGW restart. Values below 60 are raised to 60 (TS 23.007); 0 turns it off.", "60", 0, 86400),
 	ft("gtp.restart_counter_file", "S2b (GTP To The PGW)", "Restart Counter File", "The state file of the GTPv2-C Restart Counter. Empty keeps the counter at 0.", ""),
+	fb("gtp.s2b_from_node", "S2b (GTP To The PGW)", "S2b From The Node Address", "HA pair: S2b GTP-C and GTP-U use this node's own address from Pair Nodes instead of the Local GTP-C and GTP-U addresses, so each node is its own GTP peer of the core's SMF. The core must accept the node addresses first. The kit sets it from the site file's S2B_SOURCE.", "false").der(),
+	fa("gtp.hold_address", "S2b (GTP To The PGW)", "Held Service Address", "UDP 2123 and 2152 are also bound on this address and whatever arrives is discarded, when S2b runs on another address: the HA controller's checks of the service address stay true, and a PGW still sending to the old address sees its path fail and cleans up. The kit sets the service address with S2B_SOURCE=node on a pair.", "").opt().der(),
 	fb("gtp.release_on_error_indication", "S2b (GTP To The PGW)", "Release On Error Indication", "A GTP-U Error Indication from the PGW releases that PDN connection, like a PGW restart does.", "true"),
 
 	fb("pgw_discovery.dns_enabled", "PGW Discovery", "DNS Discovery", "Find the PGW per attach by DNS (TS 29.303) instead of the fixed PGW-C address.", "false"),
@@ -326,6 +331,28 @@ func (f SField) normalize(v string) (string, error) {
 		if f.Key == "bpf.xdp_interface" && !reIfaceName.MatchString(v) {
 			return "", errors.New("is not an interface name")
 		}
+		if f.Key == "epdg.nodes" {
+			if err := normNodes(v); err != nil {
+				return "", err
+			}
+			return strings.Join(strings.Fields(v), " "), nil
+		}
+		if f.Key == "ikev2.listen_addrs" {
+			var out []string
+			seen := map[string]bool{}
+			for _, a := range strings.Fields(v) {
+				ip, err := netip.ParseAddr(a)
+				if err != nil {
+					return "", fmt.Errorf("%q is not an IP address", a)
+				}
+				if seen[ip.String()] {
+					return "", fmt.Errorf("%s is listed twice", ip)
+				}
+				seen[ip.String()] = true
+				out = append(out, ip.String())
+			}
+			return strings.Join(out, " "), nil
+		}
 		if f.Key == "gtp.tun_addr" {
 			if _, err := netip.ParseAddr(v); err != nil {
 				return "", errors.New("is not an IP address")
@@ -375,6 +402,28 @@ func normTerm(v string) (string, error) {
 	return v, nil
 }
 
+var reNodeID = regexp.MustCompile(`^[a-z0-9]{1,8}$`)
+
+// normNodes checks epdg.nodes the way the ePDG does (internal/config ParseNodes).
+func normNodes(v string) error {
+	ids, addrs := map[string]bool{}, map[string]bool{}
+	for _, f := range strings.Fields(v) {
+		id, a, ok := strings.Cut(f, "=")
+		if !ok || !reNodeID.MatchString(id) {
+			return fmt.Errorf("%q is not id=address", f)
+		}
+		ip, err := netip.ParseAddr(a)
+		if err != nil {
+			return fmt.Errorf("%q: %q is not an IP address", f, a)
+		}
+		if ids[id] || addrs[ip.String()] {
+			return fmt.Errorf("%q repeats a node or an address", f)
+		}
+		ids[id], addrs[ip.String()] = true, true
+	}
+	return nil
+}
+
 // ---- the template baseline
 
 var siteSubst = regexp.MustCompile(`@([A-Z0-9_]+)@`)
@@ -388,12 +437,37 @@ func renderTemplate(tmpl string, site map[string]string) string {
 		"MCC": site["MCC"], "MNC": mnc, "MNC3": fmt.Sprintf("%03d", n), "MNC_LENGTH": strconv.Itoa(len(mnc)),
 		"XDP_IF": site["XDP_IF"], "XDP_MODE": orStr(site["XDP_MODE"], "native"),
 	}
+	for k, v := range nodeVars(site) {
+		vals[k] = v
+	}
 	return siteSubst.ReplaceAllStringFunc(tmpl, func(m string) string {
 		if v, ok := vals[m[1:len(m)-1]]; ok {
 			return v
 		}
 		return m
 	})
+}
+
+// nodeVars is deploy/lib.sh node_vars: the per-node identity values of deploy/epdg.yaml.in (S2B_SOURCE, SWM_IDENTITY).
+func nodeVars(site map[string]string) map[string]string {
+	v := map[string]string{"EPDG_NODES": "", "S2B_IP": site["EPDG_IP"], "S2B_FROM_NODE": "false", "GTP_HOLD": "", "SWM_PER_NODE": "false"}
+	s2bNode, swmNode := site["S2B_SOURCE"] == "node", site["SWM_IDENTITY"] == "node"
+	if id := site["NODE_ID"]; id != "" {
+		a, b := site["NODE_LOOPBACK"], site["PEER_LOOPBACK"]
+		if id == "b" {
+			a, b = b, a
+		}
+		v["EPDG_NODES"] = "a=" + a + " b=" + b
+		if s2bNode {
+			v["S2B_FROM_NODE"], v["GTP_HOLD"] = "true", site["EPDG_IP"]
+		}
+		if swmNode {
+			v["SWM_PER_NODE"] = "true"
+		}
+	} else if s2bNode && site["NODE_LOOPBACK"] != "" {
+		v["S2B_IP"] = site["NODE_LOOPBACK"]
+	}
+	return v
 }
 
 func stripYAMLComment(l string) string {

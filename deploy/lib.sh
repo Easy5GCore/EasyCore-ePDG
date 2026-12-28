@@ -52,11 +52,12 @@ SITE_KEYS="EPDG_IP AAA_IP PGW_GTPC_IP MCC MNC XDP_IF XDP_MODE
  OSPF_AUTH_KEY OSPF_HELLO OSPF_DEAD OSPF_COST
  SERVICE_IPS_EXTRA NODE_LOOPBACK WIFI_ROUTES
  NODE_ID MGMT_IP LINK_IP UPSTREAM_RID WG_PORT
- PEER_NODE_NAME PEER_MGMT_IP PEER_TRANSIT_IP PEER_LOOPBACK PEER_LINK_IP PEER_WG_PUBLIC_KEY"
+ PEER_NODE_NAME PEER_MGMT_IP PEER_TRANSIT_IP PEER_LOOPBACK PEER_LINK_IP PEER_WG_PUBLIC_KEY
+ S2B_SOURCE SWM_IDENTITY"
 read_site() { # read_site FILE
 	local k v line
 	for k in $SITE_KEYS; do printf -v "$k" '%s' ''; done
-	XDP_MODE=native TRANSIT_PREFIX=24 OSPF_AREA=0.0.0.0 WG_PORT=51820
+	XDP_MODE=native TRANSIT_PREFIX=24 OSPF_AREA=0.0.0.0 WG_PORT=51820 S2B_SOURCE=service SWM_IDENTITY=shared
 	while IFS= read -r line || [ -n "$line" ]; do
 		# split at the first "=": read with IFS="=" would drop the "=" a base64 value ends with
 		k=${line%%=*} v=''
@@ -89,6 +90,35 @@ netof() { # netof IP PREFIX -> the network address in CIDR form
 	local n=$(((a << 24 | b << 16 | c << 8 | d) & m))
 	printf '%d.%d.%d.%d/%d' $((n >> 24 & 255)) $((n >> 16 & 255)) $((n >> 8 & 255)) $((n & 255)) "$2"
 }
+# node_vars: the ePDG's per-node identity (deploy/epdg.yaml.in), from S2B_SOURCE and SWM_IDENTITY. The ePDG's file is
+# synced from the active node of a pair to the standby, so on a pair it carries both nodes' own addresses
+# (epdg.nodes, the same on both nodes) and the switches; each ePDG finds its own entry. On a single node,
+# S2B_SOURCE=node puts S2b on NODE_LOOPBACK directly. The defaults render the file as before.
+#   EPDG_NODES "a=<A loopback> b=<B loopback>" on a pair node, else empty
+#   S2B_IP the configured S2b GTP-C/GTP-U address; S2B_FROM_NODE true: the node address instead (pair)
+#   GTP_HOLD the service address, held on UDP 2123/2152 while S2b runs on the node address (pair)
+#   SWM_PER_NODE true: SWm Origin-Host epdg-<node>.<realm> (pair)
+node_vars() {
+	case $S2B_SOURCE in service | node) ;; *) die "S2B_SOURCE must be service or node: '$S2B_SOURCE'" ;; esac
+	case $SWM_IDENTITY in shared | node) ;; *) die "SWM_IDENTITY must be shared or node: '$SWM_IDENTITY'" ;; esac
+	EPDG_NODES='' S2B_IP=$EPDG_IP S2B_FROM_NODE=false GTP_HOLD='' SWM_PER_NODE=false
+	if [ -n "$NODE_ID" ]; then
+		case $NODE_ID in a | b) ;; *) die "NODE_ID must be a or b: '$NODE_ID'" ;; esac
+		need_set NODE_LOOPBACK PEER_LOOPBACK
+		need_ipv4 NODE_LOOPBACK PEER_LOOPBACK
+		if [ "$NODE_ID" = a ]; then EPDG_NODES="a=$NODE_LOOPBACK b=$PEER_LOOPBACK"; else EPDG_NODES="a=$PEER_LOOPBACK b=$NODE_LOOPBACK"; fi
+		if [ "$S2B_SOURCE" = node ]; then S2B_FROM_NODE=true GTP_HOLD=$EPDG_IP; fi
+		if [ "$SWM_IDENTITY" = node ]; then SWM_PER_NODE=true; fi
+	else
+		if [ "$S2B_SOURCE" = node ]; then
+			need_set NODE_LOOPBACK
+			need_ipv4 NODE_LOOPBACK
+			S2B_IP=$NODE_LOOPBACK
+		fi
+		[ "$SWM_IDENTITY" = shared ] || die "SWM_IDENTITY=node is for a pair node (NODE_ID set); a single node has one identity"
+	fi
+}
+
 need_set() { # need_set KEY...: each must be non-empty
 	local k
 	for k in "$@"; do [ -n "${!k}" ] || die "$k is not set in $SITE"; done
