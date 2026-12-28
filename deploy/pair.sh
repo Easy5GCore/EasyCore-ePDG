@@ -26,7 +26,8 @@
 #                               golang container with host networking, then install the binary and the units.
 #                               --from DIR takes the binary and the units a release bundle carries (no Docker, no internet)
 #   render                      ha0 (systemd-networkd), /etc/epdg/ha/epdg.yaml, /etc/default/easycore-epdg and
-#                               /opt/epdg/compose.ha.yml, from the site file
+#                               /opt/epdg/compose.ha.yml, from the site file. With EPDG_MODE=dual-active the controller's
+#                               file carries the SWu address buckets and the compose override is compose.aa.yml
 #   init [--force]              easycore-ha init: this node's identity and the pair key file (a pending key replaces it)
 #   status                      what is installed and running, read-only
 #
@@ -37,7 +38,7 @@
 #   --dry-run    change nothing: show what would be done, and how rendered files differ from installed ones
 #   --print      with render: print the rendered files (no root needed)
 #   --out DIR    with render: write the rendered files under DIR at their target paths
-#   --dist DIR   with render: take compose.ha.yml from DIR (default: the controller build's directory)
+#   --dist DIR   with render: take compose.ha.yml (compose.aa.yml in dual-active) from DIR (default: the controller build's directory)
 #
 # Order on a new pair: network.sh --ha and install.sh --ha on both nodes; then on node A: keys, controller,
 # render, init; on node B: keys --pair-key-file (A's), controller, render, init. See deploy/README.md "HA pair".
@@ -229,6 +230,14 @@ cmd_controller() {
 		[ -f "$out/$u" ] || die "$u is missing from EasyCore-HA $tag packaging/epdg"
 		FILES+=("/etc/systemd/system/$u|$u|0644")
 	done
+	# dual-active (EPDG_MODE): the serving unit and its slice. A controller without them cannot run the mode
+	local dual=0
+	if [ -f "$SITE" ]; then (read_site "$SITE" && [ "$EPDG_MODE" = dual-active ]) && dual=1; fi
+	for u in epdg-serve.service epdgserve.slice; do
+		if [ -f "$out/$u" ]; then FILES+=("/etc/systemd/system/$u|$u|0644")
+		elif [ "$dual" = 1 ]; then die "$u is missing from EasyCore-HA $tag packaging/epdg: EPDG_MODE=dual-active needs a controller with dual-active support (raise deploy/pair.pin)"
+		fi
+	done
 	put_all
 	systemctl daemon-reload
 	say "controller $tag installed; easycore-ha was not started or enabled"
@@ -321,6 +330,79 @@ sync:
 wait: 60s
 X
 }
+gen_epdg_yaml_aa() { # the controller's file in dual-active (EasyCore-HA epdg.Config, mode dual-active)
+	local a r i n=${#BUCKETS[@]}
+	echo "# The ePDG pair, dual-active (EasyCore-HA): the AAA is active-standby, the ePDG serves on both nodes over the SWu"
+	echo "# address buckets. The same on both nodes. The stack is EasyCore-ePDG deploy/ in $PREFIX."
+	echo "mode: dual-active"
+	echo "floating:"
+	echo "  link: svc0"
+	echo "  network_file: 10-svc0.network"
+	printf '  addresses: ['
+	printf '%s/32' "$AAA_IP"
+	for a in $SERVICE_IPS_EXTRA; do printf ', %s/32' "$a"; done
+	echo "]"
+	cat <<X
+routes: []
+ospf_interface: svc0
+frr_conf: /etc/frr/frr.conf
+units:
+  - name: epdg-aaa.service
+    listen: ["tcp $AAA_IP:3868"]
+slice: epdgha.slice
+status_url: ""
+cleanup:
+  xfrm_interface: ""
+  flush_xfrm: false
+  route_protocol: 0
+# Each node is its own GTP peer (S2B_SOURCE=node): each keeps its own GTP Restart Counter.
+restart_counter: ""
+buckets:
+  link_prefix: swu
+  network_file_prefix: 10-swu
+  addresses:
+X
+	for ((i = 0; i < n; i++)); do echo "    - {address: ${BUCKETS[$i]}/32, preferred: ${BUCKET_PREF[$i]}}"; done
+	cat <<X
+  serving:
+    unit: epdg-serve.service
+    slice: epdgserve.slice
+    listen:
+X
+	for a in "${BUCKETS[@]}"; do
+		echo "      - \"udp $a:500\""
+		echo "      - \"udp $a:4500\""
+	done
+	cat <<X
+      - "udp $NODE_LOOPBACK:2123"
+      - "udp $NODE_LOOPBACK:2152"
+      - "tcp 127.0.0.1:8080"
+    xdp: [$XDP_IF]
+    tcx: [vc-xfrm0]
+    status_url: http://127.0.0.1:8080/api/v1/status
+    admin_url: http://127.0.0.1:8080
+X
+	if [ -n "$WIFI_ROUTES" ]; then
+		echo "  routes:"
+		for r in $WIFI_ROUTES; do echo "    - {to: $r, via: $TRANSIT_GW, dev: $TRANSIT_IF}"; done
+	else
+		echo "  routes: []"
+	fi
+	cat <<X
+  guard_table: easycore_epdg_buckets
+  peer_port: 7847
+  hold_down: 10m
+  move_window: 3s
+  dead_interval: ${OSPF_DEAD:-40}s
+  call_free:
+    quiet: 30s
+    rtp_bps: 8000
+sync:
+  paths: [/etc/default/easycore-epdg, $PREFIX/compose.yml, $PREFIX/compose.aa.yml]
+  trees: [$PREFIX/epdg, $PREFIX/aaa, $PREFIX/certs]
+wait: 60s
+X
+}
 cmd_render() {
 	load_site
 	need_set EPDG_IP AAA_IP XDP_IF TRANSIT_IF TRANSIT_GW
@@ -331,20 +413,24 @@ cmd_render() {
 	local tag dist
 	tag=$(pin EASYCORE_HA_TAG)
 	dist=${DIST:-$STATE/easycore-ha-$tag}
-	[ -f "$dist/compose.ha.yml" ] || die "no $dist/compose.ha.yml: run 'pair.sh controller' first (or --dist DIR)"
+	if [ "$EPDG_MODE" = dual-active ]; then
+		[ -f "$dist/$COMPOSE_HA" ] || die "no $dist/$COMPOSE_HA: EPDG_MODE=dual-active needs the controller's dual-active packaging ($COMPOSE_HA, epdg-serve.service). Run 'pair.sh controller' with a deploy/pair.pin that has it (or --dist DIR)"
+	else
+		[ -f "$dist/compose.ha.yml" ] || die "no $dist/compose.ha.yml: run 'pair.sh controller' first (or --dist DIR)"
+	fi
 	ST=$(mktemp -d)
 	trap 'rm -rf -- "$ST"' EXIT
 	gen_ha0_netdev >"$ST/ha0.netdev"
 	gen_ha0_network >"$ST/ha0.network"
-	gen_epdg_yaml >"$ST/epdg.yaml"
+	if [ "$EPDG_MODE" = dual-active ]; then gen_epdg_yaml_aa >"$ST/epdg.yaml"; else gen_epdg_yaml >"$ST/epdg.yaml"; fi
 	gen_default_env >"$ST/easycore-epdg.default"
-	cp "$dist/compose.ha.yml" "$ST/compose.ha.yml"
+	cp "$dist/$COMPOSE_HA" "$ST/$COMPOSE_HA"
 	FILES=(
 		"$NETD/05-epdg-ha0.netdev|ha0.netdev|0644"
 		"$NETD/05-epdg-ha0.network|ha0.network|0644"
 		"$HAD/epdg.yaml|epdg.yaml|0644"
 		"/etc/default/easycore-epdg|easycore-epdg.default|0644"
-		"$PREFIX/compose.ha.yml|compose.ha.yml|0644"
+		"$PREFIX/$COMPOSE_HA|$COMPOSE_HA|0644"
 	)
 	if [ "$DRY" = 1 ]; then
 		if [ -n "$OUT" ]; then out_files "$OUT"; say "rendered into $OUT"; return 0; fi
@@ -472,7 +558,7 @@ cmd_leave() {
 	fi
 	local ts left u
 	ts=$(date -u +%Y%m%d-%H%M%S) left=/etc/epdg/ha.left-$(date -u +%Y%m%d-%H%M%S)
-	for u in easycore-ha.service epdg-main.service epdg-aaa.service epdg-ha-active.target; do
+	for u in easycore-ha.service epdg-main.service epdg-serve.service epdg-aaa.service epdg-ha-active.target; do
 		systemctl disable --now "$u" 2>/dev/null || systemctl stop "$u" 2>/dev/null || true
 	done
 	install -d -m 0700 "$left"
@@ -493,10 +579,10 @@ cmd_leave() {
 # ---------------------------------------------------------------- status
 cmd_status() {
 	local f u
-	for f in "$NODEYAML" "$HAD/pair.key" "$PENDING" "$WGKEY" "$NETKEY" "$HAD/epdg.yaml" /etc/default/easycore-epdg "$PREFIX/compose.ha.yml" /usr/local/bin/easycore-ha; do
+	for f in "$NODEYAML" "$HAD/pair.key" "$PENDING" "$WGKEY" "$NETKEY" "$HAD/epdg.yaml" /etc/default/easycore-epdg "$PREFIX/compose.ha.yml" "$PREFIX/compose.aa.yml" /usr/local/bin/easycore-ha; do
 		if [ -e "$f" ]; then printf '  present  %s\n' "$f"; else printf '  missing  %s\n' "$f"; fi
 	done
-	for u in easycore-ha.service epdg-ha-active.target epdg-aaa.service epdg-main.service easycore-epdg.service; do
+	for u in easycore-ha.service epdg-ha-active.target epdg-aaa.service epdg-main.service epdg-serve.service easycore-epdg.service; do
 		printf '  %-26s %s/%s\n' "$u" "$(systemctl is-enabled "$u" 2>/dev/null || true)" "$(systemctl is-active "$u" 2>/dev/null || true)"
 	done
 	echo "  ha0: $(ip -br addr show dev ha0 2>/dev/null | awk '{print $1, $2, $3}')"

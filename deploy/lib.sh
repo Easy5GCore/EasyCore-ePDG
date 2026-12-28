@@ -53,11 +53,12 @@ SITE_KEYS="EPDG_IP AAA_IP PGW_GTPC_IP MCC MNC XDP_IF XDP_MODE
  SERVICE_IPS_EXTRA NODE_LOOPBACK WIFI_ROUTES
  NODE_ID MGMT_IP LINK_IP UPSTREAM_RID WG_PORT
  PEER_NODE_NAME PEER_MGMT_IP PEER_TRANSIT_IP PEER_LOOPBACK PEER_LINK_IP PEER_WG_PUBLIC_KEY
- S2B_SOURCE SWM_IDENTITY"
+ S2B_SOURCE SWM_IDENTITY
+ EPDG_MODE SWU_BUCKETS SWU_PREFERRED"
 read_site() { # read_site FILE
 	local k v line
 	for k in $SITE_KEYS; do printf -v "$k" '%s' ''; done
-	XDP_MODE=native TRANSIT_PREFIX=24 OSPF_AREA=0.0.0.0 WG_PORT=51820 S2B_SOURCE=service SWM_IDENTITY=shared
+	XDP_MODE=native TRANSIT_PREFIX=24 OSPF_AREA=0.0.0.0 WG_PORT=51820 S2B_SOURCE=service SWM_IDENTITY=shared EPDG_MODE=active-standby
 	while IFS= read -r line || [ -n "$line" ]; do
 		# split at the first "=": read with IFS="=" would drop the "=" a base64 value ends with
 		k=${line%%=*} v=''
@@ -116,6 +117,51 @@ node_vars() {
 			S2B_IP=$NODE_LOOPBACK
 		fi
 		[ "$SWM_IDENTITY" = shared ] || die "SWM_IDENTITY=node is for a pair node (NODE_ID set); a single node has one identity"
+	fi
+	mode_vars
+}
+
+# mode_vars: EPDG_MODE and the SWu address buckets (SWU_BUCKETS, SWU_PREFERRED), checked and expanded. Sets
+#   EPDG_MODE      active-standby (the default, also when empty) or dual-active
+#   BUCKETS        the bucket addresses, in order; BUCKETS[0] is EPDG_IP
+#   BUCKET_PREF    the preferred node (a or b) of each bucket
+#   COMPOSE_HA     the controller's compose override in $PREFIX: compose.ha.yml, or compose.aa.yml in dual-active
+# SWU_BUCKETS in active-standby only widens the ePDG's IKE sockets (ikev2.listen_addrs); the mode decides the rest.
+mode_vars() {
+	local a b n i seen=' '
+	[ -n "$EPDG_MODE" ] || EPDG_MODE=active-standby
+	case $EPDG_MODE in active-standby | dual-active) ;; *) die "EPDG_MODE must be active-standby or dual-active: '$EPDG_MODE'" ;; esac
+	BUCKETS=() BUCKET_PREF=() COMPOSE_HA=compose.ha.yml
+	if [ -n "$SWU_BUCKETS" ]; then
+		read -r -a BUCKETS <<<"$SWU_BUCKETS"
+		n=${#BUCKETS[@]}
+		for a in "${BUCKETS[@]}"; do
+			ipv4 "$a" || die "SWU_BUCKETS in $SITE: '$a' is not an IPv4 address"
+			case $seen in *" $a "*) die "SWU_BUCKETS lists $a twice" ;; esac
+			seen="$seen$a "
+		done
+		{ [ "$n" -ge 2 ] && [ "$n" -le 16 ] && [ $((n % 2)) = 0 ]; } || die "SWU_BUCKETS must list 2 to 16 addresses, an even number (got $n)"
+		[ "${BUCKETS[0]}" = "$EPDG_IP" ] || die "the first address of SWU_BUCKETS must be EPDG_IP ($EPDG_IP), bucket 0: '${BUCKETS[0]}'"
+		for a in "${BUCKETS[@]}"; do
+			[ "$a" != "$AAA_IP" ] || die "SWU_BUCKETS must not list AAA_IP ($AAA_IP)"
+			for b in $SERVICE_IPS_EXTRA; do [ "$a" != "$b" ] || die "SWU_BUCKETS lists $a, which is also in SERVICE_IPS_EXTRA"; done
+		done
+		if [ -n "$SWU_PREFERRED" ]; then
+			read -r -a BUCKET_PREF <<<"$SWU_PREFERRED"
+			[ "${#BUCKET_PREF[@]}" = "$n" ] || die "SWU_PREFERRED must give one of a or b for each of the $n buckets (got ${#BUCKET_PREF[@]})"
+			for a in "${BUCKET_PREF[@]}"; do case $a in a | b) ;; *) die "SWU_PREFERRED entries are a or b: '$a'" ;; esac; done
+		else
+			for ((i = 0; i < n; i++)); do if [ $((i % 2)) = 0 ]; then BUCKET_PREF+=(a); else BUCKET_PREF+=(b); fi; done
+		fi
+	else
+		[ -z "$SWU_PREFERRED" ] || die "SWU_PREFERRED needs SWU_BUCKETS"
+	fi
+	if [ "$EPDG_MODE" = dual-active ]; then
+		[ -n "$SWU_BUCKETS" ] || die "EPDG_MODE=dual-active needs SWU_BUCKETS (the SWu addresses the two nodes share, the first is EPDG_IP)"
+		[ -n "$NODE_ID" ] || die "EPDG_MODE=dual-active is for a pair node (NODE_ID set)"
+		[ "$S2B_SOURCE" = node ] || die "EPDG_MODE=dual-active needs S2B_SOURCE=node: both nodes serve, each is its own GTP peer of the core"
+		[ "$SWM_IDENTITY" = node ] || die "EPDG_MODE=dual-active needs SWM_IDENTITY=node: both nodes serve, each is its own Diameter peer of the AAA"
+		COMPOSE_HA=compose.aa.yml
 	fi
 }
 
@@ -239,7 +285,7 @@ gen_default_env() { # /etc/default/easycore-epdg, read by EasyCore-HA's epdg-aaa
 # the standby by the file sync (list it under sync.paths). Written by deploy/install.sh --ha.
 EPDG_PROJECT=${PROJECT:-epdg}
 EPDG_COMPOSE=$PREFIX/compose.yml
-EPDG_COMPOSE_HA=$PREFIX/compose.ha.yml
+EPDG_COMPOSE_HA=$PREFIX/${COMPOSE_HA:-compose.ha.yml}
 EOF
 }
 

@@ -1,0 +1,110 @@
+### /etc/systemd/networkd.conf.d/10-keep-foreign.conf
+# FRR (OSPF), Docker and the ePDG install routes and rules of their own: never flush them.
+[Network]
+ManageForeignRoutes=no
+ManageForeignRoutingPolicyRules=no
+### /etc/systemd/network/10-svc0.netdev
+[NetDev]
+Name=svc0
+Kind=dummy
+### /etc/systemd/network/10-svc0.network
+# The service /32s, announced into OSPF area 0.0.0.0 (EasyCore ePDG, epdg-a)
+[Match]
+Name=svc0
+
+[Network]
+ConfigureWithoutCarrier=yes
+# HA node: the service /32s come from easycore-ha (/run/systemd/network/10-svc0.network.d) on the active node only
+### /etc/systemd/network/20-ens19.network
+# Transit: the OSPF link (ens19)
+[Match]
+Name=ens19
+
+[Network]
+Address=192.0.2.11/24
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+
+# Traffic sourced from the service /32s leaves on transit (table 200), except to other /32s and transit (main: OSPF routes)
+[Route]
+Gateway=192.0.2.1
+Table=200
+
+[RoutingPolicyRule]
+To=203.0.113.0/24
+Table=main
+Priority=90
+
+[RoutingPolicyRule]
+To=192.0.2.0/24
+Table=main
+Priority=91
+
+[RoutingPolicyRule]
+From=203.0.113.10/32
+Table=200
+Priority=100
+
+[RoutingPolicyRule]
+From=203.0.113.11/32
+Table=200
+Priority=100
+
+[RoutingPolicyRule]
+From=203.0.113.12/32
+Table=200
+Priority=100
+### /etc/frr/frr.conf
+! EasyCore ePDG, epdg-a (deploy/network.sh). OSPF area 0.0.0.0 on transit (ens19), broadcast;
+! authentication and timers only when OSPF_AUTH_KEY, OSPF_HELLO, OSPF_DEAD and OSPF_COST are set. Announced: only the service /32s and this node's loopback. Never management.
+frr defaults traditional
+hostname epdg-a
+log syslog informational
+service integrated-vtysh-config
+!
+! Import: install only /32s of the service networks from OSPF; everything else (management, a default
+! route, other networks) is denied.
+ip prefix-list SVC-NETS seq 5 permit 203.0.113.0/24 ge 32
+!
+route-map OSPF-IMPORT permit 20
+ match ip address prefix-list SVC-NETS
+ set src 203.0.113.12
+exit
+route-map OSPF-IMPORT deny 30
+exit
+!
+ip protocol ospf route-map OSPF-IMPORT
+interface ens19
+ ip ospf area 0.0.0.0
+ ip ospf network broadcast
+ ip ospf priority 0
+exit
+!
+interface svc0
+ ip ospf area 0.0.0.0
+ ip ospf passive
+exit
+!
+interface dummy-node
+ ip ospf area 0.0.0.0
+ ip ospf passive
+exit
+!
+router ospf
+ ospf router-id 192.0.2.11
+ timers throttle lsa all 100
+exit
+!
+end
+### /etc/systemd/network/10-dummy-node.netdev
+[NetDev]
+Name=dummy-node
+Kind=dummy
+### /etc/systemd/network/10-dummy-node.network
+# This node's own /32 (a passive OSPF stub; the source of its OSPF-learned routes)
+[Match]
+Name=dummy-node
+
+[Network]
+ConfigureWithoutCarrier=yes
+Address=203.0.113.12/32

@@ -84,7 +84,7 @@ func (s *Server) version(w http.ResponseWriter, r *http.Request, _ *Owner) {
 var unitRe = regexp.MustCompile(`^[a-z0-9@._-]+\.(service|target)$`)
 
 // kitUnits are the systemd units this API shows and may restart.
-var kitUnits = []string{"easycore-ha.service", "epdg-main.service", "epdg-aaa.service", "easycore-epdg.service", "epdg-ha-active.target", "frr.service", "easycore-epdg-api.service"}
+var kitUnits = []string{"easycore-ha.service", "epdg-main.service", "epdg-serve.service", "epdg-aaa.service", "easycore-epdg.service", "epdg-ha-active.target", "frr.service", "easycore-epdg-api.service"}
 
 func parseKV(s string) map[string]string {
 	m := map[string]string{}
@@ -409,7 +409,7 @@ func (s *Server) haGet(w http.ResponseWriter, r *http.Request, _ *Owner) {
 	ps, _ := s.sh(r.Context(), s.cfg.deploy("pair.sh"), "--site", s.cfg.Site, "status")
 	site, _ := s.readSite()
 	s.json(w, 200, map[string]any{
-		"paired": ok, "node": site["NODE_ID"], "status": st,
+		"paired": ok, "node": site["NODE_ID"], "mode": orStr(site["EPDG_MODE"], "active-standby"), "status": st,
 		"check": map[string]any{"ok": cerr == nil, "output": tail(chk, 40)},
 		"link":  strings.TrimSpace(link), "pair_status": ps,
 		// the public key of this node's WireGuard key (public by nature), and whether a pair key and a new one wait here
@@ -480,6 +480,13 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request, o *Owner) {
 		"units":      s.unitStates(ctx),
 		"owner":      map[string]any{"manager_name": o.ManagerName, "manager_url": o.ManagerURL, "claimed_at": o.ClaimedAt},
 		"pending":    nil,
+	}
+	out["mode"] = orStr(site["EPDG_MODE"], "active-standby")
+	if site["EPDG_MODE"] == "dual-active" {
+		// live like the HA status: the controller's bucket view rides along, so the UI's poll shows who holds what
+		if b, err := s.bucketsView(ctx); err == nil {
+			out["buckets"] = b
+		}
 	}
 	if paired {
 		out["role"] = ha["role"]
@@ -615,6 +622,9 @@ func (s *Server) certsRegenerate(w http.ResponseWriter, r *http.Request, _ *Owne
 
 // restartEpdg restarts the ePDG's unit when it runs here (the standby gets the files with the file sync).
 func (s *Server) restartEpdg(ctx context.Context, jc *JobCtx) error {
+	if s.siteVal("EPDG_MODE") == "dual-active" && s.siteVal("NODE_ID") != "" {
+		return s.serveRestart(ctx, jc, "both", false) // dual-active: the ePDG serves on both nodes
+	}
 	unit := "easycore-epdg.service"
 	if s.siteVal("NODE_ID") != "" {
 		unit = "epdg-main.service"
@@ -752,6 +762,8 @@ type upgradeIn struct {
 	// RestartController says the caller restarts the controller afterwards (POST /ha/restart-controller); it is only
 	// noted in the job log.
 	RestartController bool `json:"restart_controller"`
+	// Force: in dual-active the upgrade first drains this node's buckets; Force drains although calls are up on them.
+	Force bool `json:"force"`
 	// Bundle: the path of an uploaded git bundle and its sha256 (multipart form).
 	bundle, bundleSHA string
 }
@@ -814,7 +826,7 @@ func (s *Server) upgrade(w http.ResponseWriter, r *http.Request, _ *Owner) {
 		}
 		ha := s.siteVal("NODE_ID") != ""
 		j, err := s.jobs.Submit("upgrade", "Upgrade the kit to release "+in.Release, func(ctx context.Context, jc *JobCtx) error {
-			return s.doUpgradeRelease(ctx, jc, in, ha)
+			return s.withDrain(ctx, jc, in, ha, func() error { return s.doUpgradeRelease(ctx, jc, in, ha) })
 		})
 		if err != nil {
 			s.problem(w, 429, "busy", err.Error())
@@ -842,7 +854,7 @@ func (s *Server) upgrade(w http.ResponseWriter, r *http.Request, _ *Owner) {
 	ha := s.siteVal("NODE_ID") != ""
 	j, err := s.jobs.Submit("upgrade", "Upgrade the kit to "+in.Ref, func(ctx context.Context, jc *JobCtx) error {
 		defer cleanup()
-		return s.doUpgrade(ctx, jc, in, ha)
+		return s.withDrain(ctx, jc, in, ha, func() error { return s.doUpgrade(ctx, jc, in, ha) })
 	})
 	if err != nil {
 		cleanup()
