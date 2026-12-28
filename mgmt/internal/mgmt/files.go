@@ -62,7 +62,7 @@ func (s *Server) classify(p string) (fileSpec, bool) {
 		return fileSpec{"stack", "yaml", "the ePDG", true}, true
 	case p == pre+"aaa/aaa.config":
 		return fileSpec{"stack", "erlang", "the AAA", true}, true
-	case p == pre+"compose.yml" || p == pre+"compose.ha.yml":
+	case p == pre+"compose.yml" || p == pre+"compose.ha.yml" || p == pre+"compose.aa.yml":
 		return fileSpec{"compose", "yaml", "the stack (restart both services)", true}, true
 	case p == "/etc/epdg/ha/epdg.yaml":
 		return fileSpec{"stack", "yaml", "the pair controller and the stack", true}, true

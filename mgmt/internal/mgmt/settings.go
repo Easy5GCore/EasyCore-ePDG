@@ -63,6 +63,9 @@ var Fields = []Field{
 	{Key: "WIFI_ROUTES", Group: "network", Kind: "cidrlist", Label: "Wi-Fi Routes", Help: "The phones' Wi-Fi networks, reached through the transit gateway.", Network: true},
 	{Key: "S2B_SOURCE", Group: "service", Kind: "enum", Enum: []string{"service", "node"}, Label: "S2b Source Address", Help: "service: S2b GTP-C and GTP-U on the ePDG service address. node: on this node's loopback, so each node of a pair is its own GTP peer of the core's SMF; the core must accept the node addresses first (EasyOpen5GS plan ims.epdg_nodes). The same on both nodes, set once both run this release.", Default: "service"},
 	{Key: "SWM_IDENTITY", Group: "service", Kind: "enum", Enum: []string{"shared", "node"}, Label: "SWm Identity", Help: "shared: one SWm Origin-Host for the pair. node: epdg-a and epdg-b, each node its own Diameter peer of the AAA (a pair only). The same on both nodes, set once both run this release.", Default: "shared"},
+	{Key: "EPDG_MODE", Group: "service", Kind: "enum", Enum: []string{"active-standby", "dual-active"}, Label: "ePDG Mode", Help: "active-standby: one node serves the ePDG, the other waits. dual-active: the ePDG serves on both nodes, each holding some of the SWu address buckets (SWU_BUCKETS); the AAA stays active-standby. Needs a pair with S2B_SOURCE and SWM_IDENTITY set to node, SWU_BUCKETS, and a controller with dual-active support. Switch modes with POST /api/v1/ha/mode, not by editing this alone: the kit's written sequence moves one node at a time.", Default: "active-standby", Network: true},
+	{Key: "SWU_BUCKETS", Group: "service", Kind: "ipv4list", Label: "SWu Address Buckets", Help: "2 to 16 IPv4 addresses (an even number), space separated; the first is the ePDG Service Address (bucket 0). The ePDG's IKE listens on every one in both modes; in dual-active each is held by one node at a time and announced into OSPF by it. Not the AAA address. Keep them inside the OSPF import networks. Empty: no buckets.", Network: true},
+	{Key: "SWU_PREFERRED", Group: "service", Kind: "text", Label: "Preferred Node Per Bucket", Help: "One of a or b for each bucket, space separated, in the order of SWu Address Buckets: the node that takes that bucket by default. Empty: a b a b ... (even buckets to node a).", Default: ""},
 	{Key: "NODE_ID", Group: "pair", Kind: "enum", Enum: []string{"a", "b"}, Label: "Node Letter", Help: "Set on a pair node only.", PerNode: true},
 	{Key: "MGMT_IP", Group: "pair", Kind: "ipv4", Label: "Management Address", PerNode: true},
 	{Key: "LINK_IP", Group: "pair", Kind: "ipv4", Label: "Pair Link Address (ha0)", PerNode: true},
@@ -197,7 +200,13 @@ func validateValue(f Field, v string) error {
 			return errors.New("has the wrong number of digits")
 		}
 	case "text":
-		if f.Key == "OSPF_AREA" {
+		if f.Key == "SWU_PREFERRED" {
+			for _, x := range strings.Fields(v) {
+				if x != "a" && x != "b" {
+					return fmt.Errorf("%q is not a or b", x)
+				}
+			}
+		} else if f.Key == "OSPF_AREA" {
 			if !ipOK(v) {
 				return errors.New("is not an area in dotted form (0.0.0.0)")
 			}
@@ -242,6 +251,7 @@ func validateSite(vals map[string]string) []string {
 	if vals["S2B_SOURCE"] == "node" && vals["NODE_LOOPBACK"] == "" {
 		errs = append(errs, "S2B_SOURCE node needs NODE_LOOPBACK, the node's own address")
 	}
+	errs = append(errs, validateBuckets(vals)...)
 	if vals["NODE_ID"] != "" {
 		for _, k := range []string{"MGMT_IP", "TRANSIT_IP", "NODE_LOOPBACK", "LINK_IP", "UPSTREAM_RID", "PEER_NODE_NAME", "PEER_MGMT_IP", "PEER_TRANSIT_IP", "PEER_LOOPBACK", "PEER_LINK_IP"} {
 			if vals[k] == "" {
@@ -250,6 +260,56 @@ func validateSite(vals map[string]string) []string {
 		}
 		if vals["LINK_IP"] != "" && vals["LINK_IP"] == vals["PEER_LINK_IP"] {
 			errs = append(errs, "LINK_IP and PEER_LINK_IP must differ")
+		}
+	}
+	return errs
+}
+
+// validateBuckets is deploy/lib.sh mode_vars: EPDG_MODE, SWU_BUCKETS and SWU_PREFERRED.
+func validateBuckets(vals map[string]string) []string {
+	var errs []string
+	b := strings.Fields(vals["SWU_BUCKETS"])
+	mode := vals["EPDG_MODE"]
+	if len(b) > 0 {
+		seen := map[string]bool{}
+		for _, a := range b {
+			if seen[a] {
+				errs = append(errs, "SWU_BUCKETS lists "+a+" twice")
+			}
+			seen[a] = true
+			if a == vals["AAA_IP"] {
+				errs = append(errs, "SWU_BUCKETS must not list AAA_IP ("+a+")")
+			}
+			for _, x := range strings.Fields(vals["SERVICE_IPS_EXTRA"]) {
+				if x == a {
+					errs = append(errs, "SWU_BUCKETS lists "+a+", which is also in SERVICE_IPS_EXTRA")
+				}
+			}
+		}
+		if len(b) < 2 || len(b) > 16 || len(b)%2 != 0 {
+			errs = append(errs, fmt.Sprintf("SWU_BUCKETS must list 2 to 16 addresses, an even number (got %d)", len(b)))
+		}
+		if vals["EPDG_IP"] != "" && b[0] != vals["EPDG_IP"] {
+			errs = append(errs, "the first address of SWU_BUCKETS must be EPDG_IP ("+vals["EPDG_IP"]+"), bucket 0")
+		}
+		if p := strings.Fields(vals["SWU_PREFERRED"]); len(p) > 0 && len(p) != len(b) {
+			errs = append(errs, fmt.Sprintf("SWU_PREFERRED must give one of a or b for each of the %d buckets (got %d)", len(b), len(p)))
+		}
+	} else if vals["SWU_PREFERRED"] != "" {
+		errs = append(errs, "SWU_PREFERRED needs SWU_BUCKETS")
+	}
+	if mode == "dual-active" {
+		if len(b) == 0 {
+			errs = append(errs, "EPDG_MODE dual-active needs SWU_BUCKETS (the SWu addresses the two nodes share, the first is EPDG_IP)")
+		}
+		if vals["NODE_ID"] == "" {
+			errs = append(errs, "EPDG_MODE dual-active is for a pair node (NODE_ID set)")
+		}
+		if vals["S2B_SOURCE"] != "node" {
+			errs = append(errs, "EPDG_MODE dual-active needs S2B_SOURCE node: both nodes serve, each is its own GTP peer of the core")
+		}
+		if vals["SWM_IDENTITY"] != "node" {
+			errs = append(errs, "EPDG_MODE dual-active needs SWM_IDENTITY node: both nodes serve, each is its own Diameter peer of the AAA")
 		}
 	}
 	return errs
@@ -521,14 +581,7 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, _ *Owner)
 		s.problem(w, 422, "settings.invalid", strings.Join(errs, "; "))
 		return
 	}
-	appliedRaw, _ := os.ReadFile(s.appliedFile())
-	applied, _ := parseSite(string(appliedRaw))
-	netChanged := len(appliedRaw) == 0
-	for _, f := range Fields {
-		if f.Network && applied[f.Key] != cur[f.Key] {
-			netChanged = true
-		}
-	}
+	appliedRaw, netChanged := s.applyPlan(cur)
 	confirm := in.ConfirmNetwork == nil || *in.ConfirmNetwork
 	ha := cur["NODE_ID"] != ""
 	title := "Apply the site settings"
@@ -544,6 +597,19 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, _ *Owner)
 	}
 	s.audit.Write(AuditEntry{Action: "settings.apply", Target: j.ID, Result: "queued", Remote: clientIP(r), Detail: map[string]any{"dry_run": in.DryRun, "network_changed": netChanged, "network": in.Network}})
 	s.json(w, 202, map[string]any{"job_id": j.ID, "network_changed": netChanged, "network_rerender": in.Network || netChanged, "confirm_armed": netChanged && confirm && !in.DryRun})
+}
+
+// applyPlan is the last applied site file and whether a network key differs from it.
+func (s *Server) applyPlan(cur map[string]string) ([]byte, bool) {
+	appliedRaw, _ := os.ReadFile(s.appliedFile())
+	applied, _ := parseSite(string(appliedRaw))
+	netChanged := len(appliedRaw) == 0
+	for _, f := range Fields {
+		if f.Network && applied[f.Key] != cur[f.Key] {
+			netChanged = true
+		}
+	}
+	return appliedRaw, netChanged
 }
 
 func (s *Server) kitCmd(script string, ha bool, extra ...string) Cmd {
@@ -609,6 +675,22 @@ func (s *Server) doApply(ctx context.Context, jc *JobCtx, siteRaw, prevApplied [
 func (s *Server) restartActive(ctx context.Context, jc *JobCtx, ha bool, what []string) error {
 	if len(what) == 0 || !ha {
 		return nil
+	}
+	if contains(what, "epdg") && s.siteVal("EPDG_MODE") == "dual-active" {
+		// dual-active: the ePDG serves on both nodes, so a restart is the controller's drained restart of both, one after the other
+		if err := s.serveRestart(ctx, jc, "both", false); err != nil {
+			return err
+		}
+		rest := []string{}
+		for _, w := range what {
+			if w != "epdg" {
+				rest = append(rest, w)
+			}
+		}
+		what = rest
+		if len(what) == 0 {
+			return nil
+		}
 	}
 	st, ok := s.haStatus(ctx)
 	if !ok || st["role"] != "active" {

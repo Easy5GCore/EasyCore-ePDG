@@ -237,6 +237,77 @@ Switching a live pair to node addresses, with no drop beyond one ordinary Make A
 Back to the service address: the same steps with `S2B_SOURCE=service` (the controller's checks never change, so either
 order of daemon and controller is healthy).
 
+### Dual-active (buckets)
+
+By default one node of the pair serves the ePDG and the other waits (`EPDG_MODE=active-standby`). In `dual-active` the
+ePDG serves on **both** nodes. The phones' SWu address is split into K **buckets**: K /32s (`SWU_BUCKETS`, 2 to 16, an
+even number, the first is `EPDG_IP`), each held by exactly one node at a time and announced into OSPF by it. The core's DNS
+answers every bucket, so phones spread over both nodes, and a node that fails hands its buckets to the other. The AAA
+(`AAA_IP`, `epdg-aaa`) stays active-standby under the same controller: the node that runs it is the **control** node, and
+Make Active still moves only that role.
+
+| Site key | Default | What the kit renders |
+| --- | --- | --- |
+| `EPDG_MODE` | `active-standby` | `dual-active`: the controller's `/etc/epdg/ha/epdg.yaml` gets `mode: dual-active` and a `buckets` section (the addresses with their preferred node, the `epdg-serve.service` listeners on every bucket, UDP 500 and 4500, the node loopback on 2123 and 2152, the Wi-Fi routes without `src`); `EPDG_COMPOSE_HA` is `/opt/epdg/compose.aa.yml` (from the controller's packaging); `network.sh` makes the dummy links `swu0`..`swu<K-1>` with their passive OSPF stanzas. Needs `S2B_SOURCE=node`, `SWM_IDENTITY=node`, `SWU_BUCKETS` and a pair |
+| `SWU_BUCKETS` | (empty) | The bucket addresses. Set (in either mode), the ePDG's `ikev2.listen_addrs` lists them: IKE listens on every one |
+| `SWU_PREFERRED` | `a b a b ...` | The node that takes each bucket by default, one of `a` or `b` per bucket |
+
+`active-standby` renders exactly what it rendered before this mode existed (`deploy/tests/as_golden.sh` proves it).
+A bucket's /32 is never configured by the kit: the controller adds it on the node that holds it, and the kit only keeps the
+`swu<i>` links, their FRR stanzas (the controller's `ip ospf cost` lines on them are carried over by `network.sh` as svc0's
+is) and the routing-policy rules that send the buckets' traffic out of the transit NIC.
+
+**What the management API gives** (owner token, audited; the answers are the controller's, `easycore-ha buckets -json`
+and `easycore-ha bucket ... -json`, unchanged):
+
+| Call | What |
+| --- | --- |
+| `GET /api/v1/buckets` | Mode, term, per-node serving state, every bucket (holder, state, sessions, calls, last move). `GET /api/v1/status` and `/ha` carry `mode`, and in dual-active `buckets` |
+| `POST /api/v1/buckets/move {"address","to","force"}` | One bucket to node `a` or `b`; refused (409 `buckets.refused`, the controller's reason and `skipped_calls` in `result`) while calls are up, unless `force` |
+| `POST /api/v1/buckets/drain {"node","force"}`, `/undrain {"node"}` | All of a node's buckets to the peer (the node keeps serving, takes none), and back |
+| `POST /api/v1/buckets/handback`, `/rebalance` | Preferred holders take their buckets back now (call-free), ignoring the hold-down |
+| `POST /api/v1/epdg/restart {"node":"a\|b\|both","force"}` | A job. Dual-active: the drained restart of the serving daemon (`easycore-ha serve restart`), the nodes one after the other. Active-standby: today's restart of the ePDG unit on this node |
+| `GET /api/v1/epdg/swu-addresses`, `POST .../{addr}/accept {"accept"}`, `POST .../{addr}/release {"cause","skip_calls",...}` | The daemon's per-address view and operations, forwarded unchanged (`skip_calls` is sent explicitly, true when you leave it out). Audited |
+| `GET /api/v1/certs/{ca.crt\|epdg.crt}/pem` | The PEM of the CA or the ePDG's IKE certificate (certificate blocks only; never a key) |
+| `POST /api/v1/ha/mode {"mode","confirm":true,"values","restart_controller","force"}` | This node's step of the mode switch below, as a job. 409 `ha.mode_needs_manager` unless an EasyManager owns this node |
+
+`POST /api/v1/settings/apply` with `"restart": ["epdg"]` in dual-active is the drained restart of both nodes
+(`easycore-ha serve restart -node both`), not a plain restart; `restart: []` on the second node avoids restarting twice
+when EasyManager applies on both. `POST /api/v1/upgrade` in dual-active drains this node's buckets first (the upgrade is
+refused while calls are up on them, unless `"force": true`), upgrades as usual, and undrains; a failed upgrade leaves the node
+drained (undrain it by hand once it is fixed). The control role's rules are unchanged (active first, Make Active, then the other).
+
+**Switching a live pair to dual-active** (a quiet moment; both nodes run a kit and a controller with dual-active support,
+`deploy/pair.pin` raised and `pair.sh controller` run on both; the core's plan not yet changed). EasyManager runs it as a
+job; each step is one call on one node, and each is safe to repeat:
+
+1. **The control standby.** `POST /api/v1/ha/mode {"mode":"dual-active","confirm":true,"values":{"S2B_SOURCE":"node","SWM_IDENTITY":"node","SWU_BUCKETS":"..."}}`
+   (the values only if the site file lacks them). The node renders (`network.sh --ha`, `install.sh --ha`, `pair.sh render`; nothing is
+   started) and restarts its controller, which starts `epdg-serve` and adopts the buckets it prefers that have no holder.
+   Bucket 0 stays with the old active node. Check `GET /api/v1/buckets` on it: its serving is ready.
+2. **Make Active** to that node (`POST /api/v1/ha/switchover` on the old active). The old active releases the AAA and the
+   old single-serving state; the new control node takes `AAA_IP` and `epdg-aaa`, and its bucket manager adopts every bucket
+   that has no holder.
+3. **The old node** (now the control standby): the same `POST /api/v1/ha/mode`. Its controller serves and gets its
+   preferred buckets by hand-back after the hold-down (10 minutes), or at once with `POST /api/v1/buckets/handback`. The node
+   that was active when this started has its controller restarted only after step 2 (`controller_restart_pending` in the
+   job result; `POST /api/v1/ha/restart-controller` then).
+4. **The core.** In the packet core's plan set `ims.epdg_swu` to the bucket addresses and deploy: DNS now answers every one.
+
+**Rollback** to active-standby:
+
+1. Core: empty `ims.epdg_swu` and deploy; wait the DNS TTL and the phones' cache.
+2. Collapse onto the control node: `POST /api/v1/buckets/drain {"node":"<the other node>"}`; every bucket is then on the
+   control node.
+3. The control standby: `POST /api/v1/ha/mode {"mode":"active-standby","confirm":true}` (it holds no bucket; a node that
+   still holds one refuses, `force` overrides). It renders active-standby and restarts its controller.
+4. Make Active to that node.
+5. The other node: the same `POST /api/v1/ha/mode` with `active-standby`.
+
+`compose.aa.yml` stays on the node after a rollback; it is not read in active-standby. A hand edit of any rendered file
+here (`compose.aa.yml`, `10-swu<i>.network`, the controller's `epdg.yaml`) is kept like every other: a re-render writes the
+new version next to it as `<file>.new` (`GET /api/v1/files`, `POST /api/v1/settings/kept/...`).
+
 ### Pairing by API
 
 Every step above has a call on the [management API](#management-api), run by the same scripts. EasyManager's
