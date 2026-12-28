@@ -1,6 +1,10 @@
 package api
 
-import "time"
+import (
+	"time"
+
+	"vectorcore-epdg/internal/ikev2"
+)
 
 // ClientSummary is the /clients list/detail entry shape.
 type ClientSummary struct {
@@ -9,6 +13,8 @@ type ClientSummary struct {
 	OuterIP string `json:"outer_ip"`
 	APN     string `json:"apn"`
 	State   string `json:"state"`
+	// IKECaps is what the UE sent in its IKE messages (Phase 0 measurement); absent when the IKE SA is gone.
+	IKECaps *ikev2.SAInfo `json:"ike_caps,omitempty"`
 }
 
 // IKESADetail is the IKE SA portion of a session detail response.
@@ -40,6 +46,7 @@ type SessionDetail struct {
 	IKESA   IKESADetail   `json:"ike_sa"`
 	ChildSA ChildSADetail `json:"child_sa"`
 	S2B     *S2BDetail    `json:"s2b,omitempty"`
+	IKECaps *ikev2.SAInfo `json:"ike_caps,omitempty"`
 }
 
 // BearerDiag describes one GTP-U bearer (default or dedicated) in the diag response.
@@ -59,20 +66,21 @@ type BearerDiag struct {
 // ClientDiag is the /clients/{imsi}/diag response shape — the primary
 // troubleshooting endpoint described in docs/api_handoff.md.
 type ClientDiag struct {
-	IMSI             string       `json:"imsi"`
-	UEIP             string       `json:"ue_ip"`
-	OuterIP          string       `json:"outer_ip"`
-	APN              string       `json:"apn"`
-	State            string       `json:"state"`
-	IKESPII          string       `json:"ike_spi_i"`
-	IKESPIR          string       `json:"ike_spi_r"`
-	ESPSPIIn         string       `json:"esp_spi_in"`
-	ESPSPIOut        string       `json:"esp_spi_out"`
-	PGWControlIP     string       `json:"pgw_control_ip,omitempty"`
-	PGWControlTEID   uint32       `json:"pgw_control_teid,omitempty"`
-	DefaultBearer    *BearerDiag  `json:"default_bearer,omitempty"`
-	DedicatedBearers []BearerDiag `json:"dedicated_bearers"`
-	LastActivity     time.Time    `json:"last_activity"`
+	IMSI             string        `json:"imsi"`
+	UEIP             string        `json:"ue_ip"`
+	OuterIP          string        `json:"outer_ip"`
+	APN              string        `json:"apn"`
+	State            string        `json:"state"`
+	IKESPII          string        `json:"ike_spi_i"`
+	IKESPIR          string        `json:"ike_spi_r"`
+	ESPSPIIn         string        `json:"esp_spi_in"`
+	ESPSPIOut        string        `json:"esp_spi_out"`
+	PGWControlIP     string        `json:"pgw_control_ip,omitempty"`
+	PGWControlTEID   uint32        `json:"pgw_control_teid,omitempty"`
+	DefaultBearer    *BearerDiag   `json:"default_bearer,omitempty"`
+	DedicatedBearers []BearerDiag  `json:"dedicated_bearers"`
+	LastActivity     time.Time     `json:"last_activity"`
+	IKECaps          *ikev2.SAInfo `json:"ike_caps,omitempty"`
 }
 
 // HealthResponse is the /health response shape.
@@ -131,4 +139,23 @@ type IPsecStatsResponse struct {
 	ESPPacketsOut  uint64 `json:"esp_packets_out"`
 	ESPBytesIn     uint64 `json:"esp_bytes_in"`
 	ESPBytesOut    uint64 `json:"esp_bytes_out"`
+}
+
+// UnknownSPIResponse is the /unknown-spi response shape: requests that arrived for an IKE SA the ePDG has no
+// state for (after a restart, a lost half-open SA, a stray phone), newest last, bounded.
+type UnknownSPIResponse struct {
+	Total   uint64                  `json:"total"`
+	Entries []ikev2.UnknownSPIEntry `json:"entries"`
+}
+
+// ReleaseRequest is the body of POST /clients/{imsi}/release.
+type ReleaseRequest struct {
+	Cause string `json:"cause,omitempty" enum:"reactivation,none" default:"reactivation" doc:"reactivation: the IKE Delete carries REACTIVATION_REQUESTED_CAUSE (TS 24.302 8.1.2.3) and the UE sets the tunnel up again at once; none: a plain release"`
+}
+
+// ReleaseResponse is the response of POST /clients/{imsi}/release.
+type ReleaseResponse struct {
+	IMSI     string                `json:"imsi"`
+	Cause    string                `json:"cause"`
+	Released []ikev2.ReleaseResult `json:"released"`
 }

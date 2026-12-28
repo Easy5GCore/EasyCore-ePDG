@@ -13,7 +13,9 @@ func (s *Server) registerSessions(api huma.API) {
 	huma.Get(api, basePath+"/sessions", func(ctx context.Context, _ *struct{}) (*struct{ Body []SessionDetail }, error) {
 		var out []SessionDetail
 		for _, sess := range s.sessions.Snapshot() {
-			out = append(out, sessionDetail(sess))
+			d := sessionDetail(sess)
+			d.IKECaps = s.ikeCaps(sess)
+			out = append(out, d)
 		}
 		return &struct{ Body []SessionDetail }{out}, nil
 	})
@@ -23,7 +25,9 @@ func (s *Server) registerSessions(api huma.API) {
 		if sess == nil {
 			return nil, huma.Error404NotFound(fmt.Sprintf("no session found for IMSI %s", in.IMSI))
 		}
-		return &struct{ Body SessionDetail }{sessionDetail(sess)}, nil
+		d := sessionDetail(sess)
+		d.IKECaps = s.ikeCaps(sess)
+		return &struct{ Body SessionDetail }{d}, nil
 	})
 }
 

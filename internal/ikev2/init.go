@@ -37,6 +37,7 @@ func (s *Server) handleIKESAInit(conn *net.UDPConn, remote *net.UDPAddr, pkt []b
 		respRaw := existing.initRespRaw
 		existing.mu.Unlock()
 		if isRetransmit {
+			existing.cap.noteDuplicate()
 			s.log.Debug("IKE_SA_INIT: retransmission, resending cached response", "spi_i", hdr.InitiatorSPI, "remote", remote)
 			s.send(conn, remote, respRaw, natt)
 			return
@@ -55,6 +56,7 @@ func (s *Server) handleIKESAInit(conn *net.UDPConn, remote *net.UDPAddr, pkt []b
 	var kePayload *message.KeyExchange
 	var noncePayload *message.Nonce
 	var notifyPayloads []*message.Notification
+	var vendorIDs [][]byte
 
 	for _, pl := range ikeMsg.Payloads {
 		switch pl.Type() {
@@ -66,6 +68,10 @@ func (s *Server) handleIKESAInit(conn *net.UDPConn, remote *net.UDPAddr, pkt []b
 			noncePayload = pl.(*message.Nonce)
 		case message.TypeN:
 			notifyPayloads = append(notifyPayloads, pl.(*message.Notification))
+		case message.TypeV:
+			if v, ok := pl.(*message.VendorID); ok {
+				vendorIDs = append(vendorIDs, v.VendorIDData)
+			}
 		}
 	}
 
@@ -232,6 +238,7 @@ func (s *Server) handleIKESAInit(conn *net.UDPConn, remote *net.UDPAddr, pkt []b
 		lastSeen:    time.Now(),
 		localIP:     localIP,
 	}
+	sa2.cap.noteInit(notifyPayloads, vendorIDs)
 	s.storeSA(sa2)
 	s.send(conn, remote, respBytes, natt)
 

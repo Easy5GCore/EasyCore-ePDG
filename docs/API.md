@@ -1,8 +1,8 @@
 # Administrative API Reference
 
-VectorCore ePDG exposes a read-only HTTP API for operational visibility into
+VectorCore ePDG exposes an HTTP API for operational visibility into
 connected subscribers, IKE/IPsec state, S2b sessions, GTP-U bearers, and the
-BPF dataplane. It is built with [Huma](https://github.com/danielgtaylor/huma)
+BPF dataplane, and one action: releasing a subscriber's tunnels. It is built with [Huma](https://github.com/danielgtaylor/huma)
 and is disabled by default.
 
 This document covers the API as actually implemented (`internal/api/`).
@@ -12,31 +12,37 @@ This document covers the API as actually implemented (`internal/api/`).
 ```yaml
 api:
   enabled: true
-  listen_address: "0.0.0.0"
+  listen_address: "127.0.0.1"
   listen_port: 8080
 ```
 
 | Key | Default | Description |
 |---|---|---|
 | `enabled` | `false` | Start the admin API listener |
-| `listen_address` | `0.0.0.0` | Bind address |
+| `listen_address` | `0.0.0.0` | Bind address (the EasyCore kit sets `127.0.0.1`) |
 | `listen_port` | `8080` | Bind port |
 | `metrics_imsi_label` | `false` | Add an `imsi` label to `epdg_pdn_sessions` and `epdg_bearers` on `GET /metrics` |
 
-The API is plain HTTP, not HTTPS, and has **no authentication** — it is a
-read-only observer, but anyone who can reach `listen_address:listen_port`
-can read subscriber IMSIs, UE IPs, and SPIs. Bind to `127.0.0.1` or a
+The API is plain HTTP, not HTTPS, and has **no authentication** — anyone who
+can reach `listen_address:listen_port` can read subscriber IMSIs, UE IPs, and
+SPIs, and can release a subscriber's tunnels. Bind to `127.0.0.1` or a
 management-only interface/VLAN unless you put a reverse proxy or firewall
-ACL in front of it.
+ACL in front of it. Never bind the SWu service address the phones reach.
+
+**In the EasyCore kit** (`deploy/`) the daemon binds `127.0.0.1:8080` only. The HA
+controller reads `http://127.0.0.1:8080/api/v1/status` for its health check, and
+the kit's management API forwards the calls to it for EasyManager
+(`/api/v1/epdg/...`, owner token). An upgraded node moves to the loopback address
+when `install.sh` and `pair.sh render` write the new files; the controller and the
+daemon must restart together (see `deploy/README.md`).
 
 ## Conventions
 
 - Base path for all data endpoints: **`/api/v1`**
-- All responses are JSON and include a `$schema` field (a self-describing
-  JSON Schema URL) injected by Huma — safe to ignore.
-- All endpoints are `GET`. There is nothing to authenticate and nothing
-  mutates state: no disconnect, no session/bearer deletion, no
-  reauthentication trigger.
+- All responses are JSON. There is no `$schema` field and no `Link` header
+  (Huma builds them from the request's `Host`, so they are switched off).
+- All endpoints are `GET` except `POST /clients/{imsi}/release`, the only call
+  that changes state. There is nothing to authenticate.
 - No CORS headers are sent (`Access-Control-Allow-Origin` is absent on every
   response, including `OPTIONS`) — a browser will refuse to let cross-origin
   JavaScript read the response. The embedded `/docs` UI works because it's
@@ -47,7 +53,6 @@ ACL in front of it.
 
   ```json
   {
-    "$schema": "http://host:8080/schemas/ErrorModel.json",
     "title": "Not Found",
     "status": 404,
     "detail": "no client found for IMSI 000000000000000"
@@ -427,3 +432,87 @@ epdg_bearer_bytes_total{apn="ims",pdn_type="ipv4",qci="1",direction="uplink"} 30
 - It runs as its own `http.Server` (`internal/api/server.go`), started and
   stopped alongside the other components (IKEv2, S2b, SWm, GTP-U) from
   `cmd/epdg/main.go`.
+
+## Release a subscriber's tunnels
+
+### POST /clients/{imsi}/release
+
+Tears down every tunnel of the subscriber the way every other teardown does:
+S2b Delete Session Request to the PGW, SWm Session-Termination-Request to the
+AAA, XFRM and GTP-U removed, and an IKEv2 INFORMATIONAL request to the phone
+with a Delete payload for the IKE SA (TS 24.302 7.4.3.1 i: protocol ID 1, no
+SPIs; the CHILD SAs go with it).
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/api/v1/clients/311435300070599/release \
+  -H 'Content-Type: application/json' -d '{"cause":"reactivation"}'
+```
+
+| Body field | Values | Meaning |
+|---|---|---|
+| `cause` | `reactivation` (default), `none` | `reactivation` adds the private notify REACTIVATION_REQUESTED_CAUSE (type 40961, TS 24.302 8.1.2.3 and 8.2.9.6: protocol ID 0, SPI size 0, no data) after the Delete, so the phone re-establishes the tunnel for the same PDN connection at once (TS 24.302 7.2.4.2). `none` is a plain release. |
+
+If the ePDG has a request of its own outstanding on that IKE SA (a DPD probe or
+a MOBIKE return-routability check), IKEv2's window of one (RFC 7296 2.3) means
+the Delete cannot go out in parallel: it waits for the phone's response, for at
+most 10 s. After that the tunnel is torn down without the Delete and the result
+says so (`delete_sent: false`, `note`).
+
+```json
+{
+  "imsi": "311435300070599",
+  "cause": "reactivation",
+  "released": [
+    {
+      "spi_i": "0x3aa9eff94e415370",
+      "remote": "198.51.100.90:4500",
+      "state": "established",
+      "delete_sent": true,
+      "reactivation": true,
+      "waited_ms": 0,
+      "released": true
+    }
+  ]
+}
+```
+
+`404` when the IMSI has no tunnel, `422` for an unknown `cause`, `503` when the
+IKE server is not connected. One entry per tunnel (a subscriber can hold several).
+
+## Phone measurement data (Phase 0)
+
+`GET /clients`, `/clients/{imsi}`, `/clients/{imsi}/diag`, `/sessions` and
+`/sessions/{imsi}` carry an additive `ike_caps` object (absent when the IKE SA
+is gone), recorded per IKE SA and dropped with it:
+
+| Field | Meaning |
+|---|---|
+| `notifies_init`, `notifies_auth` | Notify types (decimal, sorted, at most 32) seen in the phone's IKE_SA_INIT and IKE_AUTH requests |
+| `vendor_ids` | Vendor ID payloads (hex, at most 8, 64 bytes each) |
+| `redirect_supported` | REDIRECT_SUPPORTED (16406, RFC 5685) was sent |
+| `mobike_supported` | MOBIKE_SUPPORTED (16396, RFC 4555) was sent in IKE_AUTH |
+| `ue_informational_count` | INFORMATIONAL requests from the phone (retransmissions not counted) |
+| `ue_liveness_count`, `last_ue_liveness` | The empty ones: the phone's own DPD, and when the last one came |
+| `ue_liveness_min_interval_ms`, `ue_liveness_avg_interval_ms` | Gaps between the empty ones |
+| `duplicate_requests` | Retransmitted requests (IKE_SA_INIT, IKE_AUTH, INFORMATIONAL) |
+
+One Info log line per IKE SA ("UE IKE capabilities") carries the capability set.
+
+### GET /unknown-spi
+
+Requests that arrived for an IKE SA the ePDG has no state for (after a restart,
+an expired half-open SA, a stray phone). Responses are not recorded. The ePDG
+answers with INVALID_IKE_SPI (rate limited, RFC 7296 2.21.4); the ring is
+fixed at the last 256 entries, oldest first, with the count since start.
+Info log lines for them are limited to one per remote address per 10 s, with a
+suppressed count.
+
+```json
+{
+  "total": 3,
+  "entries": [
+    {"time": "2026-12-28T10:00:00Z", "remote": "198.51.100.90:4500", "exchange_type": 37,
+     "message_id": 12, "flags": 0, "size": 80, "spi_i": "0x3aa9eff94e415370", "spi_r": "0xf93a263d28f4cce0", "port_4500": true}
+  ]
+}
+```

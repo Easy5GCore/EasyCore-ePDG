@@ -94,6 +94,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("GET /api/v1/settings/{kind}", own(s.getStack))
 	m.HandleFunc("PUT /api/v1/settings/{kind}", own(s.putStack))
 	m.HandleFunc("GET /api/v1/epdg/{rest...}", own(s.adminGet))
+	m.HandleFunc("POST /api/v1/epdg/clients/{imsi}/release", own(s.adminRelease))
 	m.HandleFunc("GET /api/v1/files", own(s.listFiles))
 	m.HandleFunc("GET /api/v1/files/{path...}", own(s.getFile))
 	m.HandleFunc("PUT /api/v1/files/{path...}", own(s.putFile))

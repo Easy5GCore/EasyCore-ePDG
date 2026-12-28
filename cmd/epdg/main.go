@@ -209,6 +209,7 @@ func main() {
 			Version:   version,
 			BuildDate: buildDate,
 		}, log.Logger)
+		apiSrv.SetIKE(ikeSrv)
 		if err := apiSrv.Start(ctx); err != nil {
 			log.Error("admin API failed to start", "error", err)
 			os.Exit(1)

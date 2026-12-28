@@ -40,7 +40,7 @@ type Config struct {
 	// HAControl is the controller's control socket (default /run/epdg/ha/control.sock), HAPairKey its pair key.
 	HAControl string
 	HAPairKey string
-	// AdminBase is the ePDG admin API's base URL (tests set it); empty: http://EPDG_IP:<api.listen_port>.
+	// AdminBase is the ePDG admin API's base URL (tests set it); empty: http://127.0.0.1:<api.listen_port> (the loopback address the daemon binds).
 	AdminBase string
 	Now       func() time.Time
 	// Bin is this binary's installed path: the revert timer and the detached jobs run "<Bin> hostjob ..." (default

@@ -302,11 +302,11 @@ units:
       - "udp $EPDG_IP:4500"
       - "udp $EPDG_IP:2123"
       - "udp $EPDG_IP:2152"
-      - "tcp $EPDG_IP:8080"
+      - "tcp 127.0.0.1:8080"
     xdp: [$XDP_IF]
     tcx: [vc-xfrm0]
 slice: epdgha.slice
-status_url: http://$EPDG_IP:8080/api/v1/status
+status_url: http://127.0.0.1:8080/api/v1/status
 cleanup:
   xfrm_interface: vc-xfrm0
   flush_xfrm: true

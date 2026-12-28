@@ -85,6 +85,7 @@ type authPayloads struct {
 	cp       *message.Configuration
 	eapRaw   []byte // raw EAP packet bytes (nil if no EAP payload)
 	notifies []*message.Notification
+	vendors  [][]byte // vendor ID payloads, for the capability record
 }
 
 // ────────────────────────────────────────────────────────────────────────────
@@ -100,7 +101,7 @@ func (s *Server) handleIKEAuth(conn *net.UDPConn, remote *net.UDPAddr, pkt []byt
 	sa := s.lookupSA(hdr.InitiatorSPI)
 	if sa == nil {
 		s.log.Warn("IKE_AUTH: unknown SPI", "spi_i", hdr.InitiatorSPI, "remote", remote)
-		s.sendInvalidIKESPI(conn, remote, hdr)
+		s.sendInvalidIKESPI(conn, remote, hdr, len(pkt))
 		return
 	}
 
@@ -116,6 +117,7 @@ func (s *Server) handleIKEAuth(conn *net.UDPConn, remote *net.UDPAddr, pkt []byt
 			s.log.Warn("IKE_AUTH: retransmission with bad integrity, dropped", "err", err, "remote", remote)
 			return
 		}
+		sa.cap.noteDuplicate()
 		s.log.Info("IKE_AUTH: retransmission, resending cached response",
 			"imsi", sa.imsi, "msg_id", hdr.MessageID, "state", sa.state, "remote", remote)
 		s.send(conn, remote, sa.authRespRaw, natt)
@@ -146,6 +148,10 @@ func (s *Server) handleIKEAuth(conn *net.UDPConn, remote *net.UDPAddr, pkt []byt
 		s.log.Warn("IKE_AUTH: parse failed", "err", err, "remote", remote)
 		s.sendAuthNotify(conn, remote, sa, hdr.MessageID, message.INVALID_SYNTAX, natt)
 		return
+	}
+
+	if info, first := sa.cap.noteAuth(payloads.notifies, payloads.vendors); first {
+		s.logCapabilities(sa, info, remote)
 	}
 
 	// MOBIKE (RFC 4555 §2.1): detect USE_MOBIKE in any IKE_AUTH round.
@@ -1041,6 +1047,8 @@ func parseAuthPayloads(firstType uint8, plain []byte) (*authPayloads, error) {
 			// Store raw EAP bytes to pass directly to SWm without re-parsing.
 			result.eapRaw = make([]byte, len(body))
 			copy(result.eapRaw, body)
+		case message.TypeV:
+			result.vendors = append(result.vendors, append([]byte(nil), body...))
 		case message.TypeN:
 			// Notification payload bodies contain Protocol ID (1 byte),
 			// SPI Size (1 byte), and Notify Message Type (2 bytes) before

@@ -1,6 +1,8 @@
-// Package api implements the read-only Huma administrative API described in
+// Package api implements the Huma administrative API described in
 // docs/api_handoff.md. It only reads from the session store and the GTP-U/
-// XFRM managers — it must never call any state-mutating method on them.
+// XFRM managers — it must never call any state-mutating method on them. The one
+// action is the release of a subscriber's tunnels (POST /clients/{imsi}/release),
+// which goes through the IKE server like every other teardown.
 package api
 
 import (
@@ -16,6 +18,7 @@ import (
 
 	"vectorcore-epdg/internal/config"
 	"vectorcore-epdg/internal/gtpu"
+	"vectorcore-epdg/internal/ikev2"
 	"vectorcore-epdg/internal/session"
 )
 
@@ -43,11 +46,20 @@ type gtpuStore interface {
 	ActiveSessionCount() int
 }
 
+// ikeBackend is the subset of *ikev2.Server the API uses: the per-UE measurement data, the unknown-SPI
+// ring, and the administrative release (the one thing here that changes state).
+type ikeBackend interface {
+	SAInfo(spiI uint64) (ikev2.SAInfo, bool)
+	UnknownSPI() ([]ikev2.UnknownSPIEntry, uint64)
+	ReleaseByIMSI(imsi string, reactivation bool, maxWait time.Duration) []ikev2.ReleaseResult
+}
+
 // Server hosts the administrative API's HTTP listener.
 type Server struct {
 	cfg       config.APIConfig
 	sessions  sessionStore
 	gtpu      gtpuStore
+	ike       ikeBackend
 	build     BuildInfo
 	log       *slog.Logger
 	httpSrv   *http.Server
@@ -63,6 +75,27 @@ func NewServer(cfg config.APIConfig, sessions sessionStore, gtpuMgr gtpuStore, b
 		build:    build,
 		log:      log,
 	}
+}
+
+// SetIKE connects the IKE server; without it the IKE measurement data is absent and release answers 503.
+func (s *Server) SetIKE(ike ikeBackend) { s.ike = ike }
+
+// ikeCaps returns the measurement data of the session's IKE SA, or nil.
+func (s *Server) ikeCaps(sess *session.Session) *ikev2.SAInfo {
+	if s.ike == nil {
+		return nil
+	}
+	sess.RLock()
+	spiI := sess.IkeSPII
+	sess.RUnlock()
+	if spiI == 0 {
+		return nil
+	}
+	info, ok := s.ike.SAInfo(spiI)
+	if !ok {
+		return nil
+	}
+	return &info
 }
 
 // Start builds the route table and begins serving HTTP in the background.
@@ -97,12 +130,16 @@ func (s *Server) Start(ctx context.Context) error {
 func (s *Server) newMux() *http.ServeMux {
 	mux := http.NewServeMux()
 	humaConfig := huma.DefaultConfig("VectorCore ePDG", s.build.Version)
+	// No "$schema" property and Link header in responses: huma builds them from the request's Host header,
+	// which would put whatever address the caller used into every body.
+	humaConfig.CreateHooks = nil
 	humaAPI := humago.New(mux, humaConfig)
 
 	s.registerHealth(humaAPI)
 	s.registerClients(humaAPI)
 	s.registerSessions(humaAPI)
 	s.registerStats(humaAPI)
+	s.registerIKE(humaAPI)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	return mux
 }

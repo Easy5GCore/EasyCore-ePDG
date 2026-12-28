@@ -21,6 +21,9 @@ const (
 type ikeSA struct {
 	mu sync.Mutex
 
+	// cap is the measurement data of this UE (own lock; see capture.go).
+	cap saCapture
+
 	// SPIs
 	spiI uint64
 	spiR uint64

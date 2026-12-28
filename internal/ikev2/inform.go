@@ -36,7 +36,7 @@ func (s *Server) handleInformational(conn *net.UDPConn, remote *net.UDPAddr, pkt
 	if sa == nil {
 		s.log.Debug("INFORMATIONAL: unknown SPI", "spi_i", hdr.InitiatorSPI)
 		if isRequest {
-			s.sendInvalidIKESPI(conn, remote, hdr)
+			s.sendInvalidIKESPI(conn, remote, hdr, len(pkt))
 		}
 		return
 	}
@@ -99,6 +99,7 @@ func (s *Server) handleInformational(conn *net.UDPConn, remote *net.UDPAddr, pkt
 	if natt {
 		sa.ikeOn4500 = true
 	}
+	sa.cap.noteInformational(hdr.MessageID, innerType == 0 && len(plain) == 0, time.Now())
 
 	// Parse inner payloads looking for DELETE and MOBIKE notifies.
 	var deleteIKE bool

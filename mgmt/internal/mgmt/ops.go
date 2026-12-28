@@ -487,13 +487,14 @@ func (s *Server) status(w http.ResponseWriter, r *http.Request, o *Owner) {
 		out["role"] = "standalone"
 	}
 	if ip := site["EPDG_IP"]; ip != "" {
-		if body, err := s.httpGet(ctx, "http://"+ip+":8080/api/v1/status"); err == nil {
+		hp := s.adminHostPort()
+		if body, err := s.httpGet(ctx, "http://"+hp+"/api/v1/status"); err == nil {
 			var m any
 			if json.Unmarshal(body, &m) == nil {
 				out["stack"] = m
 			}
 		} else {
-			out["stack_error"] = "the ePDG's read-only API does not answer on " + ip + ":8080 (normal on a standby node)"
+			out["stack_error"] = "the ePDG's admin API does not answer on " + hp + " (normal on a standby node)"
 		}
 	}
 	s.netMu.Lock()

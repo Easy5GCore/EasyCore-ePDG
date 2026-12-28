@@ -44,6 +44,7 @@ const (
 // Server is the IKEv2 responder.
 type Server struct {
 	invalidSPI invalidSPILimiter // rate limit for INVALID_IKE_SPI answers
+	unknown    unknownSPITracker // requests for IKE SAs we have no state for (Phase 0 measurement)
 
 	cfg     *Config
 	fullCfg *config.Config

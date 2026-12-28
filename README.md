@@ -406,9 +406,10 @@ See `docs/bpf-dataplane.md` for dataplane details.
 
 ### `api` — Administrative API
 
-Read-only HTTP API for operational visibility into subscribers, sessions,
-and dataplane statistics. Disabled by default — no authentication, so bind
-it to a trusted address if enabled.
+HTTP API for operational visibility into subscribers, sessions, and
+dataplane statistics, and the release of a subscriber's tunnels. Disabled by
+default — no authentication, so bind it to a trusted address if enabled (the
+EasyCore kit binds `127.0.0.1`, never the SWu service address).
 
 | Key | Default | Description |
 |---|---|---|

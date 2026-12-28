@@ -257,12 +257,6 @@ func (s *Server) firewallBase() []oscfg.BaseRule {
 	if s.os.env.loadState("access", &ac) && ac.SSH.Port != 0 && ac.SSH.Port != 22 {
 		sshPorts = append(sshPorts, strconv.Itoa(ac.SSH.Port))
 	}
-	adminPort := "8080"
-	if st := Stacks["epdg"]; st != nil {
-		if o := s.readOverrides(st); o["api.listen_port"] != "" {
-			adminPort = o["api.listen_port"]
-		}
-	}
 	diam := "3868"
 	if st := Stacks["aaa"]; st != nil {
 		if o := s.readOverrides(st); o["diameter.listen_port"] != "" {
@@ -278,7 +272,6 @@ func (s *Server) firewallBase() []oscfg.BaseRule {
 		udp("gtp-c s2b", "2123"),
 		udp("gtp-u", "2152"),
 		tcp("diameter", false, diam),
-		tcp("epdg admin api", false, adminPort),
 		{Rule: oscfg.Rule{Name: "ospf", Proto: "ospf"}},
 		udp("bfd", "3784", "4784"),
 	}

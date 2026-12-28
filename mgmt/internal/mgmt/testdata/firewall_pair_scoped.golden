@@ -13,7 +13,6 @@ table inet easycore_fw {
 		udp dport { 3784, 4784 } accept comment "bfd"
 		udp dport { 68 } accept comment "dhcp client"
 		tcp dport { 3868 } accept comment "diameter"
-		tcp dport { 8080 } accept comment "epdg admin api"
 		meta l4proto esp accept comment "esp"
 		udp dport { 2123 } accept comment "gtp-c s2b"
 		udp dport { 2152 } accept comment "gtp-u"

@@ -10,7 +10,7 @@ All addresses below are documentation addresses: use your own.
 
 | Container | Image | Built from | Listens on |
 | --- | --- | --- | --- |
-| `epdg` | `easycore-epdg:<commit>` | this repository, at the checked-out commit (`deploy/epdg/Dockerfile`) | `EPDG_IP`: UDP 500 and 4500 (SWu), UDP 2123 and 2152 (S2b), TCP 8080 (read-only API) |
+| `epdg` | `easycore-epdg:<commit>` | this repository, at the checked-out commit (`deploy/epdg/Dockerfile`) | `EPDG_IP`: UDP 500 and 4500 (SWu), UDP 2123 and 2152 (S2b), TCP 8080 is not here: the admin API binds `127.0.0.1` |
 | `aaa` | `easycore-epdg-aaa:<pin>` | [vectorcore-aaa](https://github.com/vectorcore-mobile/vectorcore-aaa), vendored in `deploy/aaa/upstream` at the commit `deploy/aaa/upstream/UPSTREAM` names (AGPL-3.0, `COPYING`) | `AAA_IP`: TCP 3868 (SWm from the ePDG, SWx with the HSS, S6b from the PGW) |
 
 Both images are built on the host by `install.sh`. Nothing is pulled from a registry except the base images
@@ -87,14 +87,14 @@ sudo deploy/install.sh
 ```
 
 The first run builds both images (a few minutes), writes the files, enables `easycore-epdg.service` and starts
-the stack, and then waits until the ePDG answers on `http://EPDG_IP:8080/api/v1/status`.
+the stack, and then waits until the ePDG's admin API answers on `http://127.0.0.1:8080/api/v1/status`. The admin API is on the loopback address on purpose: it lists subscribers, and the service address is the one the phones reach over Wi-Fi.
 
 Check it:
 
 ```sh
 systemctl status easycore-epdg
 docker compose -p epdg -f /opt/epdg/compose.yml ps
-curl -s http://203.0.113.10:8080/api/v1/status
+curl -s http://127.0.0.1:8080/api/v1/status
 ```
 
 ## Host network (L3)
@@ -285,6 +285,15 @@ HA pair:
 3. Make the standby active (**Make Active** on any EasyCore HA diagram). It starts on the new image. The old active
    node has the new image and files too, and uses them the next time it becomes active.
 
+**The release that moved the admin API to the loopback address** (it used to answer on `EPDG_IP:8080`, which the
+phones reach over Wi-Fi) changes two things that must agree on a node: the daemon's `api.listen_address` in
+`epdg.yaml` (file sync carries it) and the controller's `status_url` and `listen` entry in `/etc/epdg/ha/epdg.yaml`
+(file sync does not carry that one). A controller that still probes `EPDG_IP:8080` finds a new daemon unhealthy. So on
+each node, before it becomes active: `sudo deploy/pair.sh render`, then `systemctl restart easycore-ha.service`. Do the
+standby first (a controller restart is allowed there), then Make Active, then the node that was active (now standby).
+`install.sh` replaces `epdg.yaml` cleanly unless it was edited by hand: then the new file waits next to it as
+`epdg.yaml.new` (`POST /api/v1/settings/kept/{path}` adopts it) and the API keeps answering on the old address.
+
 ### Offline: the release bundle
 
 A node that cannot reach the internet upgrades from a **release bundle**. Build it from a clean checkout with
@@ -383,13 +392,14 @@ and syslog, runs one at a time as a job, and `GET /api/v1/jobs/{id}` has its log
 
 | Call | What |
 | --- | --- |
-| `GET /api/v1/status`, `/version` | Node, pair role, `easycore-ha` status, units, the stack's own read-only API (TCP 8080), kit commit, owner |
+| `GET /api/v1/status`, `/version` | Node, pair role, `easycore-ha` status, units, the stack's own admin API (127.0.0.1:8080), kit commit, owner |
 | `GET`, `PUT /api/v1/settings` | The whole site file as a typed model, validated; changes are written in place (comments stay). A key edited by hand since the API's last write is never changed unless `accept_hand_edits` is sent |
 | `POST /api/v1/settings/apply`, `/confirm`, `/revert` | Runs `network.sh`, `install.sh` and `pair.sh render` in the managed mode, as a job (`dry_run` shows the diff). A network change arms a 120 s confirm: without `confirm`, the previous settings come back. `"network": true` re-runs `network.sh` although no network key changed, to apply what a kit update renders differently (for example an FRR timer); FRR restarts only when `frr.conf` changes, and there is nothing to confirm. Files the kit kept (`<file>.new`) are reported |
 | `GET`, `PUT /api/v1/settings/epdg` and `/settings/aaa` | Every key of the ePDG's own configuration (`epdg.yaml`, all 61 keys the program reads) and of the AAA's (`aaa.config`: the template's keys, the lager keys, and the per-application `env.dia_*` keys the AAA reads that the template does not write; they are added to its environment on merge; tests fail when either catalogue drifts from the source) as a typed model: the effective value, the kit's default, an overridden flag, help, ranges. `PUT` validates (the ePDG's own rules) and writes only the changes, as overrides in `/etc/epdg/epdg.overrides.yaml` and `/etc/epdg/aaa.overrides.config`. `install.sh` merges them into the rendered files on every render (`easycore-epdg-api merge-overrides`), so an upgrade or a re-render never loses a setting; `backup.sh` saves them. Apply with `POST /settings/apply` and `"restart": ["epdg","aaa"]`: on a pair the active node's unit restarts, the standby only gets the files. Applying restarts the ePDG: connected Wi-Fi Calling phones reconnect |
 | `GET /api/v1/files`, `GET`, `PUT /api/v1/files/{path}` | The files the kit wrote (everything with a copy under `/opt/epdg/.base`, plus `/etc/docker/daemon.json` and `/etc/frr/daemons`): path, kind, sha256, state (`in_sync`, `hand_edited`, `untracked`, `missing`) and `new_pending`. `GET {path}` returns the text (OSPF keys masked), the base and the kept `.new`. `PUT` hand edits only `epdg.yaml`, `aaa.config`, `compose.yml`, `compose.ha.yml` and `/etc/epdg/ha/epdg.yaml` (validated like the overrides; `hash` refuses a stale write): the file then differs from its base, so a re-render keeps it. Network files, units, FRR and sysctl are read only: their change would skip the 120 s confirm. Restart the service for an edit to take effect |
 | `POST /api/v1/settings/kept/{path}` | Resolves a kept `<file>.new`: `{"action":"adopt"}` installs the kit's new version (the hand edit is lost, the base follows) on the editable files, `{"action":"discard"}` removes the `.new` and keeps the hand edit on any managed file |
-| `GET /api/v1/epdg/{health,status,clients,clients/IMSI,clients/IMSI/diag,sessions,sessions/IMSI,stats,stats/bpf,stats/gtpu,stats/ipsec,metrics}` | The ePDG's read-only admin API, forwarded (GET only, strict path allowlist, IMSI is 5 to 15 digits). 503 on the standby or when the stack is down |
+| `GET /api/v1/epdg/{health,status,clients,clients/IMSI,clients/IMSI/diag,sessions,sessions/IMSI,stats,stats/bpf,stats/gtpu,stats/ipsec,metrics}` | The ePDG's admin API on this node's loopback address, forwarded (GET only, strict path allowlist, IMSI is 5 to 15 digits; `unknown-spi` is the ring of requests for IKE SAs the ePDG has no state for). 503 on the standby or when the stack is down |
+| `POST /api/v1/epdg/clients/{imsi}/release` | Releases every tunnel of a subscriber: S2b Delete Session, SWm STR, and an IKE Delete to the phone. Body `{"cause": "reactivation" \| "none"}`; `reactivation` (the default) adds REACTIVATION_REQUESTED_CAUSE (TS 24.302 8.1.2.3) so the phone sets the tunnel up again at once. Waits up to 10 s behind a DPD or MOBIKE request of the ePDG's own. Owner token, audited as `epdg.release`; the answer is the daemon's (`released` per tunnel). EasyManager reaches it through `/api/v1/epdg/{a\|b}/api/v1/epdg/clients/{imsi}/release` |
 | `GET /api/v1/system/...`, `/logs/...` | The operating system of the node, all under the owner token: see [OS settings](#os-settings) |
 | `GET /api/v1/diag`, `POST /diag/{ping,traceroute,dig,port,dump,sockets,journal,capture}`, `GET /diag/jobs[/{id}]`, `GET`, `DELETE /diag/captures/{id}`, `POST /support/bundle`, `GET`, `DELETE /support/bundle/{id}` | Troubleshooting with no shell: bounded ping, traceroute or mtr, dig, TCP/UDP port check, `ip` and `ss` dumps, journal reads of the kit's units, a capped tcpdump capture (one at a time, 120 s, 64 MiB), and a support bundle (a tar.gz with a manifest: versions, unit status, journals, configuration with secrets masked, HA state, network, disk). The same endpoints and job shape as the packet core, EasyIMS and EasyDNS (shared EasyCore-HA `diag` package). Captures and bundles are audited on start, download and delete |
 | `GET /api/v1/services`, `GET /services/{name}`, `POST /services/{name}/restart`, `GET /logs`, `GET /logs/files/{build,audit}` | The kit's systemd units and compose containers; restart only those; journald and container logs |

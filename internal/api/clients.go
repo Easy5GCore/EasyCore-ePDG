@@ -18,7 +18,9 @@ func (s *Server) registerClients(api huma.API) {
 	huma.Get(api, basePath+"/clients", func(ctx context.Context, _ *struct{}) (*struct{ Body []ClientSummary }, error) {
 		var out []ClientSummary
 		for _, sess := range s.sessions.Snapshot() {
-			out = append(out, clientSummary(sess))
+			c := clientSummary(sess)
+			c.IKECaps = s.ikeCaps(sess)
+			out = append(out, c)
 		}
 		return &struct{ Body []ClientSummary }{out}, nil
 	})
@@ -28,7 +30,9 @@ func (s *Server) registerClients(api huma.API) {
 		if sess == nil {
 			return nil, huma.Error404NotFound(fmt.Sprintf("no client found for IMSI %s", in.IMSI))
 		}
-		return &struct{ Body ClientSummary }{clientSummary(sess)}, nil
+		c := clientSummary(sess)
+		c.IKECaps = s.ikeCaps(sess)
+		return &struct{ Body ClientSummary }{c}, nil
 	})
 
 	huma.Get(api, basePath+"/clients/{imsi}/diag", func(ctx context.Context, in *imsiInput) (*struct{ Body ClientDiag }, error) {
@@ -78,6 +82,7 @@ func (s *Server) clientDiag(sess *session.Session) ClientDiag {
 	}
 	sess.RUnlock()
 
+	out.IKECaps = s.ikeCaps(sess)
 	gtpuSess, ok := s.gtpu.SessionSnapshot(sess.ID)
 	if !ok {
 		return out

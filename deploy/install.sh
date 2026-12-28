@@ -260,11 +260,11 @@ else
 	systemctl start easycore-epdg.service
 fi
 for _ in $(seq 1 30); do
-	if curl -fsS -m 2 "http://$EPDG_IP:8080/api/v1/status" >/dev/null 2>&1; then
-		say "the ePDG answers on $EPDG_IP:8080 ($EPDG_IMAGE, AAA $AAA_IMAGE)"
+	if curl -fsS -m 2 "http://127.0.0.1:8080/api/v1/status" >/dev/null 2>&1; then
+		say "the ePDG's admin API answers on 127.0.0.1:8080 ($EPDG_IMAGE, AAA $AAA_IMAGE)"
 		exit 0
 	fi
 	sleep 2
 done
-echo "the ePDG does not answer on $EPDG_IP:8080 yet: docker compose -p $PROJECT -f $PREFIX/compose.yml logs" >&2
+echo "the ePDG does not answer on 127.0.0.1:8080 yet: docker compose -p $PROJECT -f $PREFIX/compose.yml logs" >&2
 exit 1

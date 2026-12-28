@@ -65,7 +65,8 @@ func (l *invalidSPILimiter) allow(src net.IP, spiI uint64, now time.Time) bool {
 // request came from, and copies the SPIs and the Message ID (RFC 7296 section
 // 2.21.4). It lets the UE notice at once that the SA is gone instead of
 // retransmitting into silence. Responses are never answered.
-func (s *Server) sendInvalidIKESPI(conn *net.UDPConn, remote *net.UDPAddr, hdr *message.IKEHeader) {
+func (s *Server) sendInvalidIKESPI(conn *net.UDPConn, remote *net.UDPAddr, hdr *message.IKEHeader, size int) {
+	s.noteUnknownSPI(conn, remote, hdr, size)
 	if conn == nil || remote == nil || hdr.Flags&message.ResponseBitCheck != 0 {
 		return
 	}

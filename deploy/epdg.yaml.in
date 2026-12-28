@@ -16,9 +16,12 @@ logging:
   level: info
   file: /var/log/vectorcore/epdg/epdg.log
 
+# The admin API (sessions, clients, stats, /metrics, release) is for this node only: it answers on the loopback
+# address, never on the SWu service address the phones reach over Wi-Fi. The HA controller and the kit's management
+# API (EasyManager reaches it through that) read it there.
 api:
   enabled: true
-  listen_address: @EPDG_IP@
+  listen_address: 127.0.0.1
   listen_port: 8080
   metrics_imsi_label: false
 

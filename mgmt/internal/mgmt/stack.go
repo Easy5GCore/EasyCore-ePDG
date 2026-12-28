@@ -88,8 +88,8 @@ var EPDGFields = []SField{
 	fe("logging.level", "Logging", "Log Level", "How much the ePDG logs. debug is very chatty: it logs per packet decisions.", "info", "debug", "info", "warn", "error").req(),
 	ft("logging.file", "Logging", "Log File", "The log file inside the container (the kit maps it to the host's log directory).", "/var/log/vectorcore/epdg/epdg.log"),
 
-	fb("api.enabled", "Admin API", "Admin API Enabled", "The read-only admin API on TCP 8080. EasyManager's Subscribers, Sessions and Data Plane pages read it: turning it off blinds them.", "false"),
-	fa("api.listen_address", "Admin API", "Listen Address", "The address the admin API binds. The kit binds the ePDG service address, so only the active node answers.", "0.0.0.0"),
+	fb("api.enabled", "Admin API", "Admin API Enabled", "The admin API on TCP 8080, on this node's loopback address. EasyManager's Subscribers, Sessions and Data Plane pages read it through the management API: turning it off blinds them.", "false"),
+	fa("api.listen_address", "Admin API", "Listen Address", "The address the admin API binds. The kit binds 127.0.0.1: the admin API lists subscribers and must not be reachable from the SWu service address the phones use. The management API and the HA controller read it there.", "127.0.0.1"),
 	fi("api.listen_port", "Admin API", "Listen Port", "TCP port of the admin API. EasyManager and the kit read it on the same port.", "8080", 1, 65535),
 	fb("api.metrics_imsi_label", "Admin API", "IMSI Label On Metrics", "Adds an imsi label to the per-session metrics: one time series per subscriber. Off by default; a large population makes Prometheus heavy.", "false"),
 
