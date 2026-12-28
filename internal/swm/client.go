@@ -178,7 +178,7 @@ func (c *Client) ExchangeEAP(ctx context.Context, req EAPRequest) (*EAPResult, e
 }
 
 func (c *Client) connectLoop() {
-	backoff := time.Second
+	bo := newBackoff()
 	for {
 		select {
 		case <-c.ctx.Done():
@@ -187,16 +187,16 @@ func (c *Client) connectLoop() {
 		}
 		conn, err := c.dial(c.ctx)
 		if err != nil {
-			c.log.Warn("SWm Diameter peer connect failed", "peer_addr", c.peerAddr(), "proto", c.cfg.SWM.Proto, "error", err)
-			c.sleep(backoff)
-			backoff = minDuration(backoff*2, 30*time.Second)
+			d := bo.next()
+			c.log.Warn("SWm Diameter peer connect failed", "peer_addr", c.peerAddr(), "proto", c.cfg.SWM.Proto, "error", err, "retry_in", d.String())
+			c.sleep(d)
 			continue
 		}
-		backoff = time.Second
 		if err := c.handshake(conn); err != nil {
 			_ = conn.Close()
-			c.log.Warn("SWm Diameter handshake failed", "peer_addr", c.peerAddr(), "error", err)
-			c.sleep(backoff)
+			d := bo.next()
+			c.log.Warn("SWm Diameter handshake failed", "peer_addr", c.peerAddr(), "error", err, "retry_in", d.String())
+			c.sleep(d)
 			continue
 		}
 		c.mu.Lock()
@@ -204,7 +204,8 @@ func (c *Client) connectLoop() {
 		close(c.openedCh)
 		c.openedCh = make(chan struct{})
 		c.mu.Unlock()
-		c.log.Info("SWm Diameter peer ready", "peer_addr", c.peerAddr())
+		readyAt := time.Now()
+		c.log.Info("SWm Diameter peer ready", "peer_addr", c.peerAddr(), "origin_state_id", originStateID)
 
 		errCh := make(chan error, 1)
 		go c.readLoop(conn, errCh)
@@ -221,7 +222,14 @@ func (c *Client) connectLoop() {
 			}
 			c.failPendingLocked(err)
 			c.mu.Unlock()
-			c.log.Warn("SWm Diameter peer disconnected", "peer_addr", c.peerAddr(), "error", err)
+			// a connection that stayed up resets the backoff; one the peer drops at once (a peer that accepts the
+			// CER and then closes) keeps growing it, so a broken peer is not hammered
+			if time.Since(readyAt) >= backoffStable {
+				bo.reset()
+			}
+			d := bo.next()
+			c.log.Warn("SWm Diameter peer disconnected", "peer_addr", c.peerAddr(), "error", err, "retry_in", d.String())
+			c.sleep(d)
 		}
 	}
 }
@@ -281,7 +289,7 @@ func (c *Client) handshake(conn net.Conn) error {
 	cer := c.newRequest(diameter.CommandCER, 0, false, []diameter.AVP{
 		diameter.UTF8AVP(diameter.AVPOriginHost, 0, c.cfg.SWM.OriginHost),
 		diameter.UTF8AVP(diameter.AVPOriginRealm, 0, c.cfg.SWM.OriginRealm),
-		diameter.Uint32AVP(diameter.AVPOriginStateID, 0, uint32(time.Now().Unix())),
+		diameter.Uint32AVP(diameter.AVPOriginStateID, 0, originStateID),
 		diameter.AddressAVP(diameter.AVPHostIPAddress, localIP),
 		diameter.Uint32AVP(diameter.AVPVendorID, 0, 0),
 		diameter.UTF8AVPFlags(diameter.AVPProductName, 0, 0, "VectorCore ePDG"),
@@ -787,13 +795,6 @@ func (c *Client) watchdogTimeout() time.Duration {
 		return time.Duration(c.cfg.SWM.WatchdogTimeoutSeconds) * time.Second
 	}
 	return 10 * time.Second
-}
-
-func minDuration(a, b time.Duration) time.Duration {
-	if a < b {
-		return a
-	}
-	return b
 }
 
 func resultReason(code uint32) string {
