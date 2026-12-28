@@ -95,7 +95,7 @@ render() { # render <template> <out>
 		-e "s|@MCC@|$MCC|g" -e "s|@MNC@|$MNC|g" -e "s|@MNC3@|$MNC3|g" -e "s|@MNC_LENGTH@|$MNC_LENGTH|g" \
 		-e "s|@XDP_IF@|$XDP_IF|g" -e "s|@XDP_MODE@|$XDP_MODE|g" \
 		-e "s|@EPDG_NODES@|$EPDG_NODES|g" -e "s|@S2B_IP@|$S2B_IP|g" -e "s|@S2B_FROM_NODE@|$S2B_FROM_NODE|g" \
-		-e "s|@GTP_HOLD@|$GTP_HOLD|g" -e "s|@SWM_PER_NODE@|$SWM_PER_NODE|g" \
+		-e "s|@SWM_LOCAL@|$SWM_LOCAL|g" -e "s|@LEGACY_LISTEN@|$LEGACY_LISTEN|g" -e "s|@GTP_HOLD@|$GTP_HOLD|g" -e "s|@SWM_PER_NODE@|$SWM_PER_NODE|g" \
 		-e "s|@EPDG_IMAGE@|$EPDG_IMAGE|g" -e "s|@AAA_IMAGE@|$AAA_IMAGE|g" \
 		-e "s|@PREFIX@|$PREFIX|g" -e "s|@PROJECT@|$PROJECT|g" "$1" >"$2"
 	if grep -n '@[A-Z0-9_]*@' "$2" >&2; then die "unfilled value in $(basename "$1")"; fi

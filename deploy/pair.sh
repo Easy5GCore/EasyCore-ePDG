@@ -391,15 +391,20 @@ X
 	cat <<X
   guard_table: easycore_epdg_buckets
   peer_port: 7847
-  hold_down: 10m
+  weights: {a: $((10#$SWU_WEIGHT_A)), b: $((10#$SWU_WEIGHT_B))}
+  auto_handback: $([ "$BUCKET_AUTO_HANDBACK" = on ] && echo true || echo false)
+  hold_down: $BUCKET_HOLD_DOWN
+  max_moves_per_10m: $((10#$BUCKET_MAX_MOVES))
   move_window: 3s
   dead_interval: ${OSPF_DEAD:-40}s
   call_free:
-    quiet: 30s
-    rtp_bps: 8000
+    quiet: $((10#$CALL_QUIET_SEC))s
+    rtp_bps: $((10#$CALL_RTP_BPS))
+# The ePDG's own epdg.yaml is not synced in dual-active: it names this node's own address (swm.local_addr), so each node
+# renders its own (the management API applies a change on both nodes).
 sync:
   paths: [/etc/default/easycore-epdg, $PREFIX/compose.yml, $PREFIX/compose.aa.yml]
-  trees: [$PREFIX/epdg, $PREFIX/aaa, $PREFIX/certs]
+  trees: [$PREFIX/aaa, $PREFIX/certs]
 wait: 60s
 X
 }

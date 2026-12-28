@@ -54,11 +54,13 @@ SITE_KEYS="EPDG_IP AAA_IP PGW_GTPC_IP MCC MNC XDP_IF XDP_MODE
  NODE_ID MGMT_IP LINK_IP UPSTREAM_RID WG_PORT
  PEER_NODE_NAME PEER_MGMT_IP PEER_TRANSIT_IP PEER_LOOPBACK PEER_LINK_IP PEER_WG_PUBLIC_KEY
  S2B_SOURCE SWM_IDENTITY
- EPDG_MODE SWU_BUCKETS SWU_PREFERRED"
+ EPDG_MODE SWU_BUCKETS SWU_PREFERRED
+ SWU_WEIGHT_A SWU_WEIGHT_B BUCKET_AUTO_HANDBACK BUCKET_HOLD_DOWN BUCKET_MAX_MOVES CALL_QUIET_SEC CALL_RTP_BPS"
 read_site() { # read_site FILE
 	local k v line
 	for k in $SITE_KEYS; do printf -v "$k" '%s' ''; done
 	XDP_MODE=native TRANSIT_PREFIX=24 OSPF_AREA=0.0.0.0 WG_PORT=51820 S2B_SOURCE=service SWM_IDENTITY=shared EPDG_MODE=active-standby
+	SWU_WEIGHT_A=50 SWU_WEIGHT_B=50 BUCKET_AUTO_HANDBACK=on BUCKET_HOLD_DOWN=10m BUCKET_MAX_MOVES=6 CALL_QUIET_SEC=30 CALL_RTP_BPS=8000
 	while IFS= read -r line || [ -n "$line" ]; do
 		# split at the first "=": read with IFS="=" would drop the "=" a base64 value ends with
 		k=${line%%=*} v=''
@@ -102,7 +104,7 @@ netof() { # netof IP PREFIX -> the network address in CIDR form
 node_vars() {
 	case $S2B_SOURCE in service | node) ;; *) die "S2B_SOURCE must be service or node: '$S2B_SOURCE'" ;; esac
 	case $SWM_IDENTITY in shared | node) ;; *) die "SWM_IDENTITY must be shared or node: '$SWM_IDENTITY'" ;; esac
-	EPDG_NODES='' S2B_IP=$EPDG_IP S2B_FROM_NODE=false GTP_HOLD='' SWM_PER_NODE=false
+	EPDG_NODES='' S2B_IP=$EPDG_IP S2B_FROM_NODE=false GTP_HOLD='' SWM_PER_NODE=false SWM_LOCAL=$EPDG_IP LEGACY_LISTEN=$EPDG_IP
 	if [ -n "$NODE_ID" ]; then
 		case $NODE_ID in a | b) ;; *) die "NODE_ID must be a or b: '$NODE_ID'" ;; esac
 		need_set NODE_LOOPBACK PEER_LOOPBACK
@@ -131,7 +133,8 @@ mode_vars() {
 	local a b n i seen=' '
 	[ -n "$EPDG_MODE" ] || EPDG_MODE=active-standby
 	case $EPDG_MODE in active-standby | dual-active) ;; *) die "EPDG_MODE must be active-standby or dual-active: '$EPDG_MODE'" ;; esac
-	BUCKETS=() BUCKET_PREF=() COMPOSE_HA=compose.ha.yml
+	BUCKETS=() BUCKET_PREF=() COMPOSE_HA=compose.ha.yml HOLD_DOWN_MIN=10
+	balance_checks
 	if [ -n "$SWU_BUCKETS" ]; then
 		read -r -a BUCKETS <<<"$SWU_BUCKETS"
 		n=${#BUCKETS[@]}
@@ -151,7 +154,7 @@ mode_vars() {
 			[ "${#BUCKET_PREF[@]}" = "$n" ] || die "SWU_PREFERRED must give one of a or b for each of the $n buckets (got ${#BUCKET_PREF[@]})"
 			for a in "${BUCKET_PREF[@]}"; do case $a in a | b) ;; *) die "SWU_PREFERRED entries are a or b: '$a'" ;; esac; done
 		else
-			for ((i = 0; i < n; i++)); do if [ $((i % 2)) = 0 ]; then BUCKET_PREF+=(a); else BUCKET_PREF+=(b); fi; done
+			bucket_split "$n"
 		fi
 	else
 		[ -z "$SWU_PREFERRED" ] || die "SWU_PREFERRED needs SWU_BUCKETS"
@@ -162,7 +165,50 @@ mode_vars() {
 		[ "$S2B_SOURCE" = node ] || die "EPDG_MODE=dual-active needs S2B_SOURCE=node: both nodes serve, each is its own GTP peer of the core"
 		[ "$SWM_IDENTITY" = node ] || die "EPDG_MODE=dual-active needs SWM_IDENTITY=node: both nodes serve, each is its own Diameter peer of the AAA"
 		COMPOSE_HA=compose.aa.yml
+		# EPDG_IP is bucket 0: not local on the node that does not hold it, so nothing binds it but the IKE sockets (IP_FREEBIND).
+		# SWm leaves from this node's own address, the GTP hold sockets (no IP_FREEBIND) are off, and so is the transitional
+		# admin listener on the service address. This file then differs per node: it is not synced (pair.sh epdg.yaml sync.trees)
+		GTP_HOLD='' SWM_LOCAL=$NODE_LOOPBACK LEGACY_LISTEN='""'
 	fi
+}
+
+# bucket_split K: BUCKET_PREF for K buckets from SWU_WEIGHT_A and SWU_WEIGHT_B. Node a prefers round(K*wA/(wA+wB)) of
+# them, at least one per node with a weight, none for a weight of 0. A and B alternate while both have buckets left, so both
+# nodes get low indexes (50/50 of 4: a b a b; 75/25 of 4: a b a a).
+bucket_split() {
+	local k=$1 wa=$((10#$SWU_WEIGHT_A)) wb=$((10#$SWU_WEIGHT_B)) na i ra rb
+	if [ "$wa" = 0 ]; then na=0
+	elif [ "$wb" = 0 ]; then na=$k
+	else
+		na=$(((2 * k * wa + wa + wb) / (2 * (wa + wb))))
+		[ "$na" -ge 1 ] || na=1
+		[ "$na" -le $((k - 1)) ] || na=$((k - 1))
+	fi
+	ra=$na rb=$((k - na))
+	for ((i = 0; i < k; i++)); do
+		if [ "$ra" -gt 0 ] && { [ $((i % 2)) = 0 ] || [ "$rb" = 0 ]; }; then BUCKET_PREF+=(a) ra=$((ra - 1))
+		elif [ "$rb" -gt 0 ]; then BUCKET_PREF+=(b) rb=$((rb - 1))
+		else BUCKET_PREF+=(a) ra=$((ra - 1)); fi
+	done
+}
+
+# balance_checks: the load-balancing keys (SWU_WEIGHT_*, BUCKET_*, CALL_*), checked; BUCKET_HOLD_DOWN in minutes: HOLD_DOWN_MIN.
+# They are rendered only in dual-active; the checks are always on, so a wrong value is found before the mode is switched.
+balance_checks() {
+	local k v
+	for k in SWU_WEIGHT_A SWU_WEIGHT_B; do
+		v=${!k}
+		[[ $v =~ ^[0-9]{1,3}$ ]] && [ "$((10#$v))" -le 100 ] || die "$k must be 0 to 100: '$v'"
+	done
+	[ "$((10#$SWU_WEIGHT_A + 10#$SWU_WEIGHT_B))" -gt 0 ] || die "SWU_WEIGHT_A and SWU_WEIGHT_B must not both be 0: no node would take a bucket"
+	case $BUCKET_AUTO_HANDBACK in on | off) ;; *) die "BUCKET_AUTO_HANDBACK must be on or off: '$BUCKET_AUTO_HANDBACK'" ;; esac
+	[[ $BUCKET_HOLD_DOWN =~ ^([0-9]{1,4})([mh])$ ]] || die "BUCKET_HOLD_DOWN must be a number of minutes or hours (10m, 2h), 1m to 24h: '$BUCKET_HOLD_DOWN'"
+	HOLD_DOWN_MIN=$((10#${BASH_REMATCH[1]}))
+	[ "${BASH_REMATCH[2]}" = m ] || HOLD_DOWN_MIN=$((HOLD_DOWN_MIN * 60))
+	{ [ "$HOLD_DOWN_MIN" -ge 1 ] && [ "$HOLD_DOWN_MIN" -le 1440 ]; } || die "BUCKET_HOLD_DOWN must be 1m to 24h: '$BUCKET_HOLD_DOWN'"
+	[[ $BUCKET_MAX_MOVES =~ ^[0-9]{1,3}$ ]] && [ "$((10#$BUCKET_MAX_MOVES))" -ge 1 ] && [ "$((10#$BUCKET_MAX_MOVES))" -le 100 ] || die "BUCKET_MAX_MOVES must be 1 to 100: '$BUCKET_MAX_MOVES'"
+	[[ $CALL_QUIET_SEC =~ ^[0-9]{1,4}$ ]] && [ "$((10#$CALL_QUIET_SEC))" -ge 1 ] && [ "$((10#$CALL_QUIET_SEC))" -le 3600 ] || die "CALL_QUIET_SEC must be 1 to 3600 seconds: '$CALL_QUIET_SEC'"
+	[[ $CALL_RTP_BPS =~ ^[0-9]{1,8}$ ]] && [ "$((10#$CALL_RTP_BPS))" -ge 1 ] && [ "$((10#$CALL_RTP_BPS))" -le 10000000 ] || die "CALL_RTP_BPS must be 1 to 10000000 bytes per second: '$CALL_RTP_BPS'"
 }
 
 need_set() { # need_set KEY...: each must be non-empty
