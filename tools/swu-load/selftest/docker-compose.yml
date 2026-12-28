@@ -1,0 +1,23 @@
+# Self-test responder: strongSwan acting as an ePDG (test CA certificate, EAP-AKA
+# server side from the same Milenage keys). Run through selftest.py, which
+# sets SELFTEST_DIR and SWU_IMAGE. Addresses are documentation-style (RFC 5737).
+name: swu-selftest
+services:
+  responder:
+    image: ${SWU_IMAGE:-swu-load:latest}
+    container_name: swu-selftest-responder
+    command: ["responder"]
+    cap_add: [NET_ADMIN]
+    environment:
+      SWU_STATE: /state
+    volumes:
+      - ${SELFTEST_DIR}/responder:/state
+    networks:
+      swu-selftest:
+        ipv4_address: 198.51.100.2
+networks:
+  swu-selftest:
+    name: swu-selftest
+    ipam:
+      config:
+        - subnet: 198.51.100.0/24
