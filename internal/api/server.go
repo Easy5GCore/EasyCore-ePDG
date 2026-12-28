@@ -17,6 +17,7 @@ import (
 	"github.com/danielgtaylor/huma/v2/adapters/humago"
 
 	"vectorcore-epdg/internal/config"
+	"vectorcore-epdg/internal/events"
 	"vectorcore-epdg/internal/gtpu"
 	"vectorcore-epdg/internal/ikev2"
 	"vectorcore-epdg/internal/session"
@@ -64,6 +65,7 @@ type Server struct {
 	sessions  sessionStore
 	gtpu      gtpuStore
 	ike       ikeBackend
+	events    *events.Recorder
 	build     BuildInfo
 	log       *slog.Logger
 	httpSrv   *http.Server
@@ -89,6 +91,9 @@ func NewServer(cfg config.APIConfig, sessions sessionStore, gtpuMgr gtpuStore, b
 func (s *Server) SetIdentity(id config.Identity, originStateID uint32) {
 	s.identity, s.stateID = &id, originStateID
 }
+
+// SetEvents connects the tunnel and call history behind GET /events.
+func (s *Server) SetEvents(r *events.Recorder) { s.events = r }
 
 // SetIKE connects the IKE server; without it the IKE measurement data is absent and release answers 503.
 func (s *Server) SetIKE(ike ikeBackend) { s.ike = ike }
@@ -169,6 +174,7 @@ func (s *Server) newMux() *http.ServeMux {
 	s.registerStats(humaAPI)
 	s.registerIKE(humaAPI)
 	s.registerSWuAddresses(humaAPI)
+	s.registerEvents(humaAPI)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	return mux
 }

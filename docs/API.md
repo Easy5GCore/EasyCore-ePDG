@@ -86,6 +86,7 @@ management API of the previous release keeps working during an upgrade (see
 | GET | `/api/v1/stats/bpf` | Raw BPF dataplane counters (XDP downlink, TC uplink, map occupancy) |
 | GET | `/api/v1/stats/gtpu` | GTP-U packet counters derived from the BPF counters above |
 | GET | `/api/v1/stats/ipsec` | ESP packet/byte counters from the kernel XFRM states |
+| GET | `/api/v1/events` | Tunnel and call history (ring, `after`/`limit` paging) |
 | GET | `/api/v1/swu-addresses` | Per SWu (IKE listen) address: tunnels, sessions, calls, active media, linked addresses |
 | POST | `/api/v1/swu-addresses/{addr}/accept` | Stop or resume answering IKE_SA_INIT on one SWu address |
 | POST | `/api/v1/swu-addresses/{addr}/release` | Release the tunnels of one SWu address |
@@ -598,6 +599,7 @@ curl -s -X POST http://127.0.0.1:8080/api/v1/swu-addresses/192.0.2.30/release \
 | `skip_calls` | `true` | Leave alone the IKE SAs with a call (QCI 1 or 2 bearer) or active media. |
 | `quiet_sec`, `rtp_bps` | `30`, `8000` | The active-media check, as above. |
 | `parallel` | `32` | At most this many IKE SAs are released at once. |
+| `reason` | `release` | The `cause` recorded in the history (`GET /events`) for the tunnels released: `release`, `move` (the address is being moved to the peer node), `failover` or `restart`. |
 | `deadline_ms` | `2500` | Overall bound. Releases still running at the deadline are reported in `failed` and finish in the background. |
 
 Every IKE SA on the address (not skipped) goes through the same release as `POST /clients/{imsi}/release`: the IKE
@@ -609,3 +611,46 @@ INFORMATIONAL Delete to the UE, S2b Delete Session, SWm Session-Termination-Requ
 
 `skipped_calls` holds the IMSI of every SA left alone (`spi:<hex>` for an SA without one); `failed` holds
 `"<imsi>: <reason>"` strings.
+
+## History: tunnels and calls
+
+### GET /events
+
+```bash
+curl -s 'http://127.0.0.1:8080/api/v1/events?after=0&limit=1000'
+```
+
+```json
+{"boot_id": "9f2c41d07ab35e18", "next": 4, "events": [
+  {"seq": 1, "at": "2026-12-28T10:00:00Z", "type": "tunnel_up", "imsi": "001010000000001", "address": "192.0.2.30",
+   "node": "a", "inner_ip": "10.45.0.2", "apn": "ims"},
+  {"seq": 2, "at": "2026-12-28T10:00:05Z", "type": "call_start", "imsi": "001010000000001", "address": "192.0.2.30",
+   "node": "a", "inner_ip": "10.45.0.2", "apn": "ims", "ebi": 6, "qci": 1},
+  {"seq": 3, "at": "2026-12-28T10:01:05Z", "type": "call_end", "imsi": "001010000000001", "address": "192.0.2.30",
+   "node": "a", "inner_ip": "10.45.0.2", "apn": "ims", "ebi": 6, "qci": 1, "cause": "pgw", "duration_s": 60},
+  {"seq": 4, "at": "2026-12-28T10:30:00Z", "type": "tunnel_down", "imsi": "001010000000001", "address": "192.0.2.30",
+   "node": "a", "inner_ip": "10.45.0.2", "apn": "ims", "cause": "ue", "duration_s": 1800}]}
+```
+
+The history is an in-memory ring (`api.events_ring` in `epdg.yaml`, default 100000). `seq` rises by one per event;
+`boot_id` is new at every process start and the seq restarts at 1 with it, so a poller that sees a new `boot_id`
+starts again from `after=0`. A poller passes the `next` of one answer as `after` of the next; with nothing new,
+`next` equals `after`. Recording never waits for a reader: a poller that falls so far behind that the ring has
+overwritten events it has not read gets `lost` (the number of events missed) and continues from the oldest one kept.
+Query parameters: `after` (default 0), `limit` (1-10000, default 1000). The ring is not persisted.
+
+| Field | Meaning |
+|---|---|
+| `node` | This node's id in `epdg.nodes`; `""` on a single node. |
+| `address` | The SWu address of the IKE SA (the address the phone connected to). |
+| `inner_ip`, `apn` | The phone's inner address and the APN, on every event of the tunnel. |
+
+Types:
+- `tunnel_up`: the final IKE_AUTH response went out.
+- `tunnel_down`: `cause` is `ue` (the phone deleted it or re-attached), `epdg` (the PGW released the PDN connection, or
+  an internal failure), `dpd` (the phone stopped answering liveness probes), `release` (an administrative release,
+  per subscriber or per address), `move` (the per-address release said `"reason":"move"`), `failover` or `restart`
+  (`"reason":"restart"` in the per-address release, and the ePDG's own shutdown). `duration_s` is the tunnel's age.
+- `call_start`: the PGW created a dedicated bearer with QCI 1 (voice) or 2 (video); `ebi`, `qci`.
+- `call_end`: the PGW deleted it (`cause: "pgw"`), or the tunnel went down with the call open
+  (`cause: "tunnel_down"`, recorded just before the `tunnel_down`). `duration_s` is the call's length.

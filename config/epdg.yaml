@@ -17,6 +17,8 @@ api:
   # Add an imsi label to epdg_pdn_sessions/epdg_bearers on GET /metrics
   # (one time series per subscriber; useful in a lab, costly at scale).
   metrics_imsi_label: false
+  # Size of the in-memory history ring behind GET /api/v1/events (tunnel and call events).
+  events_ring: 100000
 
 ikev2:
   listen_addr: 0.0.0.0

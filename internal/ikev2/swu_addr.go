@@ -12,6 +12,8 @@ import (
 	"sort"
 	"sync"
 	"time"
+
+	"vectorcore-epdg/internal/events"
 )
 
 // mediaSampleEvery is how often the ESP byte counters of the kernel are read; mediaKeep how much history is kept
@@ -329,6 +331,52 @@ type AddrReleaseOpts struct {
 	RTPBps       uint64        // threshold of the active-media check
 	Parallel     int           // at most this many SAs are released at once (default 32)
 	Deadline     time.Duration // overall bound (default 2.5 s)
+	Reason       string        // history cause of tunnel_down: release (default), move, failover or restart
+}
+
+// recordUp reports an established tunnel (the final IKE_AUTH response is out) to the history: the SWu address of
+// the IKE SA, the UE's inner address and the APN.
+func (s *Server) recordUp(sa *ikeSA, paa net.IP) {
+	if s.rec == nil {
+		return
+	}
+	addr := ""
+	switch {
+	case sa.lst != nil:
+		addr = sa.lst.addr.String()
+	case sa.localIP != nil:
+		addr = sa.localIP.String()
+	}
+	inner := ""
+	if paa != nil {
+		inner = paa.String()
+	}
+	s.rec.TunnelUp(sa.spiI, sa.sessionID, sa.imsi, addr, inner, sa.apn)
+}
+
+// recordDown reports the end of the SA's tunnel to the history: the cause an administrative release set, else the
+// one the teardown reason stands for. A tunnel that never came up (half-open SA) or was reported already records
+// nothing.
+func (s *Server) recordDown(sa *ikeSA, reason string) {
+	if s.rec == nil {
+		return
+	}
+	cause, _ := sa.downCause.Load().(string)
+	if cause == "" {
+		switch {
+		case reason == "ike_delete_by_ue", reason == "implicit_detach", reason == "stale_replaced_by_new_sa":
+			cause = events.CauseUE
+		case reason == "dpd_timeout":
+			cause = events.CauseDPD
+		case reason == "admin_release":
+			cause = events.CauseRelease
+		case reason == "epdg_shutdown":
+			cause = events.CauseRestart
+		default: // network release by the PGW, MOBIKE or install failures
+			cause = events.CauseEPDG
+		}
+	}
+	s.rec.TunnelDown(sa.spiI, cause)
 }
 
 // AddrReleaseResult is the outcome of ReleaseAddress.
@@ -356,6 +404,10 @@ func (s *Server) ReleaseAddress(addr string, o AddrReleaseOpts) (AddrReleaseResu
 		o.Deadline = 2500 * time.Millisecond
 	}
 	name := l.addr.String()
+	cause := o.Reason
+	if cause == "" {
+		cause = events.CauseRelease
+	}
 	res := AddrReleaseResult{SkippedCalls: []string{}, Failed: []string{}}
 	type job struct {
 		sa   *ikeSA
@@ -407,6 +459,7 @@ func (s *Server) ReleaseAddress(addr string, o AddrReleaseOpts) (AddrReleaseResu
 			}
 			// a request of ours still outstanding is waited for at most until the deadline
 			wait := time.Until(start.Add(o.Deadline))
+			j.sa.downCause.Store(cause)
 			results <- done{j.name, rel(j.sa, o.Reactivation, wait), true}
 		}(j)
 	}

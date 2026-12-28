@@ -820,6 +820,7 @@ func (s *Server) handleAuthFinal(conn *net.UDPConn, remote *net.UDPAddr, sa *ike
 		return
 	}
 
+	s.recordUp(sa, paa)
 	s.log.Info("IKE_AUTH complete",
 		"imsi", sa.imsi, "apn", sa.apn, "paa", paa,
 		"esp_spi_local", fmt.Sprintf("%08x", sa.localESPSPI),

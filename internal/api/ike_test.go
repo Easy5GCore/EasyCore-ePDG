@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"vectorcore-epdg/internal/config"
+	"vectorcore-epdg/internal/events"
 	"vectorcore-epdg/internal/ikev2"
 )
 
@@ -203,5 +204,60 @@ func TestSWuAddressesAPI(t *testing.T) {
 	}
 	if rec := post("/api/v1/swu-addresses/192.0.2.99/release", `{}`); rec.Code != 404 {
 		t.Fatalf("unknown address release: %d", rec.Code)
+	}
+}
+
+func TestEventsAPI(t *testing.T) {
+	srv := newTestServer(t)
+	srv.SetIKE(&fakeIKE{})
+	mux := srv.newMux()
+	get := func(path string) (int, string) {
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, httptest.NewRequest(http.MethodGet, path, nil))
+		return rec.Code, rec.Body.String()
+	}
+	if code, _ := get("/api/v1/events"); code != 503 {
+		t.Fatalf("without a recorder: %d", code)
+	}
+	r := events.New(100, "a")
+	srv.SetEvents(r)
+	r.TunnelUp(1, "s", "001010000000001", "192.0.2.30", "10.45.0.2", "ims")
+	r.CallStart("s", 6, 1)
+	r.TunnelDown(1, events.CauseMove)
+	code, body := get("/api/v1/events?after=0&limit=2")
+	var p events.Page
+	if err := json.Unmarshal([]byte(body), &p); err != nil || code != 200 || len(p.Events) != 2 || p.Next != 2 || p.BootID == "" || p.Events[0].Node != "a" {
+		t.Fatalf("%d %s", code, body)
+	}
+	if !strings.Contains(body, `"type":"tunnel_up","imsi":"001010000000001","address":"192.0.2.30","node":"a","inner_ip":"10.45.0.2","apn":"ims"`) {
+		t.Fatalf("shape: %s", body)
+	}
+	code, body = get("/api/v1/events?after=2")
+	p = events.Page{}
+	if err := json.Unmarshal([]byte(body), &p); err != nil || code != 200 || len(p.Events) != 2 || p.Events[0].Type != events.CallEnd || p.Events[1].Cause != events.CauseMove || p.Next != 4 {
+		t.Fatalf("%d %s", code, body)
+	}
+	if code, _ := get("/api/v1/events?limit=0"); code != 422 {
+		t.Fatalf("limit 0: %d", code)
+	}
+}
+
+func TestSWuReleaseReasonAPI(t *testing.T) {
+	mux, f := fullMux(t)
+	post := func(body string) int {
+		req := httptest.NewRequest(http.MethodPost, "/api/v1/swu-addresses/192.0.2.30/release", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		rec := httptest.NewRecorder()
+		mux.ServeHTTP(rec, req)
+		return rec.Code
+	}
+	if post(`{"reason":"move"}`) != 200 || f.relOpts.Reason != "move" {
+		t.Fatalf("reason move: %+v", f.relOpts)
+	}
+	if post(`{}`) != 200 || f.relOpts.Reason != "release" {
+		t.Fatalf("default reason: %+v", f.relOpts)
+	}
+	if post(`{"reason":"bogus"}`) != 422 {
+		t.Fatal("unknown reason accepted")
 	}
 }

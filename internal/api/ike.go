@@ -7,6 +7,7 @@ import (
 
 	"github.com/danielgtaylor/huma/v2"
 
+	"vectorcore-epdg/internal/events"
 	"vectorcore-epdg/internal/ikev2"
 )
 
@@ -58,6 +59,18 @@ type swuReleaseInput struct {
 	Body SWuReleaseRequest
 }
 
+func (s *Server) registerEvents(api huma.API) {
+	huma.Get(api, basePath+"/events", func(ctx context.Context, in *struct {
+		After uint64 `query:"after" default:"0" doc:"return the events with a seq greater than this; 0: from the oldest kept"`
+		Limit int    `query:"limit" default:"1000" minimum:"1" maximum:"10000" doc:"most events in the answer"`
+	}) (*struct{ Body events.Page }, error) {
+		if s.events == nil {
+			return nil, huma.Error503ServiceUnavailable("the event history is not running")
+		}
+		return &struct{ Body events.Page }{s.events.Since(in.After, in.Limit)}, nil
+	})
+}
+
 // registerSWuAddresses adds the per-SWu-address routes the HA bucket manager uses to move one service address
 // between two nodes (EasyCore active-active, Phase B).
 func (s *Server) registerSWuAddresses(api huma.API) {
@@ -100,6 +113,7 @@ func (s *Server) registerSWuAddresses(api huma.API) {
 			RTPBps:       b.RTPBps,
 			Parallel:     b.Parallel,
 			Deadline:     time.Duration(b.DeadlineMS) * time.Millisecond,
+			Reason:       b.Reason,
 		})
 		if !ok {
 			return nil, huma.Error404NotFound(fmt.Sprintf("%s is not an IKE listen address", in.Addr))

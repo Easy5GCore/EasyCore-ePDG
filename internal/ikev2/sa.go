@@ -5,6 +5,7 @@ package ikev2
 import (
 	"net"
 	"sync"
+	"sync/atomic"
 	"time"
 )
 
@@ -154,4 +155,8 @@ type ikeSA struct {
 	// lst is the SWu socket pair of the IKE_SA_INIT (EasyCore): requests of ours go out from it. nil in tests that
 	// set the server's sockets directly.
 	lst *listener
+
+	// downCause is the tunnel_down cause an administrative release sets before it tears the SA down (history);
+	// empty: derived from the teardown reason.
+	downCause atomic.Value // string
 }

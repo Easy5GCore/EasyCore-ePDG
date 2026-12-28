@@ -41,6 +41,9 @@ type APIConfig struct {
 	// gauges on /metrics (one time series per subscriber; off by default).
 	// After itskimffs/vectorcore-ePDG commit 381f1ee.
 	MetricsIMSILabel bool
+	// EventsRing is the size of the in-memory history ring behind GET /events (tunnel and call events; EasyCore
+	// active-active history). Default 100000.
+	EventsRing int
 }
 
 type PGWDiscoveryConfig struct {
@@ -427,6 +430,8 @@ func setValue(cfg *Config, section, key, value string) error {
 			cfg.API.LegacyListenAddress = value
 		case "metrics_imsi_label":
 			return setBool(value, &cfg.API.MetricsIMSILabel, section, key)
+		case "events_ring":
+			return setInt(value, &cfg.API.EventsRing, section, key)
 		}
 	default:
 		return fmt.Errorf("unknown config section %q", section)
@@ -479,6 +484,7 @@ func Default() *Config {
 			Enabled:       false,
 			ListenAddress: "0.0.0.0",
 			ListenPort:    8080,
+			EventsRing:    100000,
 		},
 	}
 }

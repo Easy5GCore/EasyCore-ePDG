@@ -16,6 +16,7 @@ import (
 	"vectorcore-epdg/internal/api"
 	"vectorcore-epdg/internal/config"
 	"vectorcore-epdg/internal/cpucaps"
+	"vectorcore-epdg/internal/events"
 	"vectorcore-epdg/internal/gtpu"
 	"vectorcore-epdg/internal/ikev2"
 	"vectorcore-epdg/internal/logging"
@@ -181,6 +182,8 @@ func main() {
 		return handlePGWDeleteBearer(ctx, manager, gtpuManager, s2bClient, swmClient, log.Logger, event, releaseIKE)
 	})
 
+	rec := events.New(cfg.API.EventsRing, identity.Node)
+	history.Store(rec)
 	ikeSrv := ikev2.NewServer(&ikev2.Config{
 		ListenAddr:   cfg.IKEv2.ListenAddr,
 		ListenAddrV6: cfg.IKEv2.ListenAddrV6,
@@ -194,6 +197,7 @@ func main() {
 	ikeSrv.SetSessionManager(manager)
 	ikeSrv.SetS2B(s2bClient)
 	ikeSrv.SetGTPU(gtpuManager)
+	ikeSrv.SetEvents(rec)
 	ikeSrvRef.Store(ikeSrv)
 	if err := ikeSrv.ListenAndServe(ctx); err != nil {
 		log.Error("IKEv2 server failed to start", "error", err)
@@ -239,6 +243,7 @@ func main() {
 			BuildDate: buildDate,
 		}, log.Logger)
 		apiSrv.SetIKE(ikeSrv)
+		apiSrv.SetEvents(rec)
 		apiSrv.SetIdentity(identity, swm.OriginStateID())
 		if err := apiSrv.Start(ctx); err != nil {
 			log.Error("admin API failed to start", "error", err)
@@ -304,6 +309,9 @@ func waitComponent(log *slog.Logger, component string, timeout time.Duration, st
 // ────────────────────────────────────────────────────────────────────────────
 // PGW-initiated event handlers (s2b callbacks)
 // ────────────────────────────────────────────────────────────────────────────
+
+// history is the tunnel and call history (GET /api/v1/events); nil (a nil *Recorder records nothing) until main sets it.
+var history atomic.Pointer[events.Recorder]
 
 // releaseIKEFunc tears down the UE's IKE SA (IKE Delete to the UE, XFRM) for
 // a PDN connection the PGW has released. It must run before the session's S2B
@@ -459,6 +467,7 @@ func handlePGWCreateBearer(ctx context.Context, manager *session.Manager, gtpuMa
 			result.LocalUserTEID = localTEID
 			result.LocalUserIP = net.ParseIP(localGTPU)
 		}
+		history.Load().CallStart(sess.ID, dedicatedEBI, bearer.QCI)
 		result.Bearers = append(result.Bearers, s2b.CreateBearerBearerResult{
 			EBI:           dedicatedEBI,
 			Accepted:      true,
@@ -554,6 +563,7 @@ func handlePGWDeleteBearer(ctx context.Context, manager *session.Manager, gtpuMa
 			log.Warn("PGW Delete Bearer remove failed", "session_id", sess.ID, "ebi", ebi, "error", err)
 			return s2b.DeleteBearerResult{Cause: 64, PGWControlTEID: pgwControlTEID}
 		}
+		history.Load().CallEnd(sess.ID, ebi, events.CallPGW)
 	}
 	return s2b.DeleteBearerResult{Cause: 16, PGWControlTEID: pgwControlTEID}
 }
