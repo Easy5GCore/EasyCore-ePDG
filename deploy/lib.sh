@@ -106,7 +106,19 @@ kit_revs() {
 	AAA_PIN=$(sed -n 's/^pin=//p' "$D/aaa/upstream/UPSTREAM")
 	[[ $AAA_PIN =~ ^[0-9a-f]{40}$ ]] || die "deploy/aaa/upstream/UPSTREAM names no pin"
 	EPDG_IMAGE=easycore-epdg:$REV
-	AAA_IMAGE=easycore-epdg-aaa:${AAA_PIN:0:12}
+	AAA_IMAGE=easycore-epdg-aaa:$(aaa_tag "$D" "$AAA_PIN")
+}
+
+# aaa_tag DEPLOY_DIR PIN: the AAA image tag, the upstream pin and a hash of the kit's build of it (the Dockerfile and
+# aaa/patches/*.patch), so a changed patch builds a new image. tools/make-bundle.sh computes the same.
+aaa_tag() {
+	local f h
+	h=$(for f in "$1/aaa/Dockerfile" "$1"/aaa/patches/*.patch; do
+		[ -f "$f" ] || continue
+		printf '%s\n' "${f##*/}"
+		cat "$f"
+	done | sha256sum | cut -c1-8)
+	printf '%s-%s' "${2:0:12}" "$h"
 }
 
 # --- packages, installed the way install.sh installs Docker (needrestart must never restart docker or frr)

@@ -441,9 +441,24 @@ func TestEveryAAAKeyIsCatalogued(t *testing.T) {
 	if n < 15 {
 		t.Errorf("found only %d get_env keys: the pattern no longer matches the sources", n)
 	}
+	// the kit's patches to the vendored source (deploy/aaa/patches): the lines they add
+	patches, _ := filepath.Glob(filepath.Join(kitRoot, "deploy", "aaa", "patches", "*.patch"))
+	for _, p := range patches {
+		b, _ := os.ReadFile(p)
+		for _, l := range strings.Split(string(b), "\n") {
+			if !strings.HasPrefix(l, "+") || strings.HasPrefix(l, "+++") {
+				continue
+			}
+			for _, m := range re.FindAllStringSubmatch(l, -1) {
+				if !have[m[1]] {
+					t.Errorf("%s reads %s, the catalogue lacks it", filepath.Base(p), m[1])
+				}
+			}
+		}
+	}
 	// the template's own top-level and lager keys
 	tpl, _ := os.ReadFile(filepath.Join(kitRoot, "deploy", "aaa.config.in"))
-	for _, m := range regexp.MustCompile(`\{(log_root|colored|crash_log|error_logger_redirect|eap_aka_prime_network_name)\b`).FindAllStringSubmatch(string(tpl), -1) {
+	for _, m := range regexp.MustCompile(`\{(log_root|colored|crash_log|error_logger_redirect|eap_aka_prime_network_name|swm_peer_hold_ms)\b`).FindAllStringSubmatch(string(tpl), -1) {
 		if !have[m[1]] {
 			t.Errorf("aaa.config.in writes %s, the catalogue lacks it", m[1])
 		}

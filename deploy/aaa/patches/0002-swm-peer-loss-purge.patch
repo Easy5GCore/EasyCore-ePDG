@@ -1,0 +1,629 @@
+diff -ruN a/src/aaa_diameter_swm.erl b/src/aaa_diameter_swm.erl
+--- a/src/aaa_diameter_swm.erl	2026-12-28 19:27:11.597945167 +0000
++++ b/src/aaa_diameter_swm.erl	2026-12-28 19:27:11.612979387 +0000
+@@ -42,13 +42,20 @@
+ 
+ -record(swm_state, {
+ 	table_id, % ets table id
+-	tx_timeout :: non_neg_integer()
++	tx_timeout :: non_neg_integer(),
++	%% ePDG Diameter peers by lower-case Origin-Host: #{osi => Origin-State-Id of
++	%% its last connection | undefined, up => boolean(), timer => {Ref, TRef} | undefined}.
++	peers = #{} :: map(),
++	%% fun(OriginHost, Reason, At), Reason = restarted | hold_expired; default:
++	%% purge_peer_sessions/3. Replaced by the tests.
++	purge_fun :: fun((string(), atom(), integer()) -> term()) | undefined
+ }).
+ 
+ -export([start_link/0]).
+ -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
+ -export([code_change/3, format_status/1, terminate/2]).
+ -export([register_pending/3, cancel_pending/3]).
++-export([peer_up/3, peer_down/1]).
+ 
+ -export([rx_der_auth_request/4,
+ 	 rx_der_auth_compl_request/2,
+@@ -78,6 +85,8 @@
+ -define(ENV_DEFAULT_DIAMETER_WATCHDOG_TIMER_MS, 30000).
+ -define(ENV_DEFAULT_DIAMETER_WATCHDOG_CFG, [{okay, 3}, {suspect, 1}]).
+ -define(ENV_DEFAULT_DIAMETER_TRANSMIT_TIMER_MS, 10000).
++%% EasyCore-HA control failover: peer lost 3 s + confirm 6 s + promotion deadline 90 s.
++-define(ENV_DEFAULT_SWM_PEER_HOLD_MS, 99000).
+ 
+ -define(SWM_VENDOR_ID_3GPP, 10415).
+ -define(SWM_VENDOR_ID_ETSI, 13019).
+@@ -120,6 +129,15 @@
+ cancel_pending(Imsi, Kind, Pid) ->
+ 	gen_server:call(?SERVER, {cancel_pending, Imsi, Kind, Pid}).
+ 
++%% An ePDG Diameter peer connected (OriginHost, Origin-State-Id: integer or
++%% undefined; At: erlang:monotonic_time() of the event) or its connection ended.
++%% Called from the Diameter callbacks, which must not block: only a cast.
++peer_up(OriginHost, OriginStateId, At) ->
++	gen_server:cast(?SERVER, {peer_up, OriginHost, OriginStateId, At}).
++
++peer_down(OriginHost) ->
++	gen_server:cast(?SERVER, {peer_down, OriginHost}).
++
+ %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+ % Tx over emulated SWm wire:
+ %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+@@ -236,6 +254,36 @@
+ 	end,
+ 	{noreply, State};
+ 
++%% SWm sessions of an ePDG whose connection is gone are ended only if the ePDG
++%% restarted (its Origin-State-Id changed, RFC 6733 8.16: it lost its sessions)
++%% or stays away longer than swm_peer_hold_ms. A reconnect within the hold with
++%% the same Origin-State-Id, or without one, ends nothing.
++do_handle_cast({peer_up, OriginHost, OriginStateId, At}, State) ->
++	Key = peer_key(OriginHost),
++	Peers = State#swm_state.peers,
++	Prev = maps:get(Key, Peers, #{}),
++	cancel_hold_timer(Prev),
++	case {maps:get(osi, Prev, undefined), OriginStateId} of
++	{Old, New} when is_integer(Old), is_integer(New), Old =/= New ->
++		purge(State, OriginHost, restarted, At);
++	_ ->
++		ok
++	end,
++	Peer = #{osi => OriginStateId, up => true, timer => undefined},
++	{noreply, State#swm_state{peers = maps:put(Key, Peer, Peers)}};
++
++do_handle_cast({peer_down, OriginHost}, State) ->
++	Key = peer_key(OriginHost),
++	Peers = State#swm_state.peers,
++	case maps:get(Key, Peers, #{}) of
++	#{up := false} ->
++		{noreply, State};
++	Prev ->
++		Timer = start_hold_timer(OriginHost),
++		Peer = #{osi => maps:get(osi, Prev, undefined), up => false, timer => Timer},
++		{noreply, State#swm_state{peers = maps:put(Key, Peer, Peers)}}
++	end;
++
+ do_handle_cast(Info, S) ->
+ 	error_logger:error_report(["unknown handle_cast", {module, ?MODULE}, {info, aaa_log:safe(Info)}, {state, S}]),
+ 	{noreply, S}.
+@@ -243,6 +291,19 @@
+ handle_info(Info, State) ->
+ 	aaa_log:guard(fun() -> do_handle_info(Info, State) end).
+ 
++do_handle_info({peer_hold_expired, OriginHost, Ref}, State) ->
++	Key = peer_key(OriginHost),
++	Peers = State#swm_state.peers,
++	case maps:get(Key, Peers, #{}) of
++	#{up := false, timer := {Ref, _}} = Prev ->
++		purge(State, OriginHost, hold_expired, erlang:monotonic_time()),
++		%% the sessions are gone: nothing is left to compare a later Origin-State-Id with
++		Peer = Prev#{osi := undefined, timer := undefined},
++		{noreply, State#swm_state{peers = maps:put(Key, Peer, Peers)}};
++	_ -> %% the peer came back, or an older timer
++		{noreply, State}
++	end;
++
+ do_handle_info(Info, S) ->
+ 	error_logger:error_report(["unknown handle_info", {module, ?MODULE}, {info, aaa_log:safe(Info)}, {state, S}]),
+ 	{noreply, S}.
+@@ -316,6 +377,47 @@
+ 		Fallback()
+ 	end.
+ 
++peer_key(OriginHost) when is_binary(OriginHost) -> peer_key(binary_to_list(OriginHost));
++peer_key(OriginHost) -> string:lowercase(OriginHost).
++
++%% swm_peer_hold_ms: 0 turns the purge after a hold off.
++hold_ms() ->
++	case application:get_env(?ENV_APP_NAME, swm_peer_hold_ms, ?ENV_DEFAULT_SWM_PEER_HOLD_MS) of
++	Ms when is_integer(Ms), Ms >= 0 -> Ms;
++	_ -> ?ENV_DEFAULT_SWM_PEER_HOLD_MS
++	end.
++
++start_hold_timer(OriginHost) ->
++	case hold_ms() of
++	0 ->
++		undefined;
++	Ms ->
++		Ref = make_ref(),
++		{Ref, erlang:send_after(Ms, self(), {peer_hold_expired, OriginHost, Ref})}
++	end.
++
++cancel_hold_timer(#{timer := {_Ref, TRef}}) -> erlang:cancel_timer(TRef), ok;
++cancel_hold_timer(_) -> ok.
++
++purge(#swm_state{purge_fun = undefined}, OriginHost, Reason, At) ->
++	purge_peer_sessions(OriginHost, Reason, At);
++purge(#swm_state{purge_fun = Fun}, OriginHost, Reason, At) ->
++	Fun(OriginHost, Reason, At).
++
++%% In a process of its own: the FSMs may take a while to answer (they hold the
++%% request while an SWx answer is pending), the peer tracker must not wait.
++purge_peer_sessions(OriginHost, Reason, At) ->
++	spawn(fun() ->
++		Ended = [N || Pid <- aaa_ue_fsm:all_pids(),
++			      {ok, N} <- [aaa_ue_fsm:purge_swm_sessions(Pid, OriginHost, At)]],
++		lager:notice("SWm peer ~s lost (~s): ~p SWm session(s) ended~n",
++			     [OriginHost, purge_reason_text(Reason), lists:sum(Ended)])
++	      end),
++	ok.
++
++purge_reason_text(restarted) -> "restarted";
++purge_reason_text(hold_expired) -> "hold expired".
++
+ %% Destination-Host/-Realm: the ePDG (the DER's Origin-Host/-Realm). Left
+ %% undefined when not known; prepare_request then uses the picked peer.
+ build_rar(SessionId, NAI, Epdg) ->
+@@ -390,4 +492,134 @@
+ 	#diameter_caps{origin_host = {"aaa.epc.example", "dra.epc.example"},
+ 		       origin_realm = {"epc.example", "dra-realm"}}.
+ 
++%% The peer tracker. The test process plays the gen_server: it is the one the
++%% hold timer messages go to, and the purge function reports to it.
++tracker() ->
++	Me = self(),
++	#swm_state{purge_fun = fun(Host, Reason, _At) -> Me ! {purged, Host, Reason} end}.
++
++with_hold(Ms, Fun) ->
++	application:set_env(?ENV_APP_NAME, swm_peer_hold_ms, Ms),
++	try Fun()
++	after application:unset_env(?ENV_APP_NAME, swm_peer_hold_ms)
++	end.
++
++cast(Msg, State) ->
++	{noreply, State1} = do_handle_cast(Msg, State),
++	State1.
++
++info(Msg, State) ->
++	{noreply, State1} = do_handle_info(Msg, State),
++	State1.
++
++no_purge() ->
++	receive {purged, Host, Reason} -> {purged, Host, Reason} after 100 -> none end.
++
++up(Host, Osi, State) -> cast({peer_up, Host, Osi, erlang:monotonic_time()}, State).
++down(Host, State) -> cast({peer_down, Host}, State).
++
++%% waits for the hold timer message and hands it to the tracker
++expire(State) ->
++	receive {peer_hold_expired, _, _} = Msg -> info(Msg, State)
++	after 1000 -> error(no_hold_timer)
++	end.
++
++reconnect_within_hold_with_the_same_state_id_purges_nothing_test() ->
++	with_hold(5000, fun() ->
++		S0 = up("epdg-a.epc.example", 7, tracker()),
++		S1 = down("epdg-a.epc.example", S0),
++		_ = up("epdg-a.epc.example", 7, S1),
++		?assertEqual(none, no_purge())
++	end).
++
++reconnect_within_hold_without_a_state_id_purges_nothing_test() ->
++	with_hold(5000, fun() ->
++		%% neither connection, or only one of them, had an Origin-State-Id
++		[begin
++			S1 = down("epdg-a.epc.example", up("epdg-a.epc.example", Before, tracker())),
++			_ = up("epdg-a.epc.example", After, S1)
++		 end || {Before, After} <- [{undefined, undefined}, {undefined, 9}, {7, undefined}]],
++		?assertEqual(none, no_purge())
++	end).
++
++reconnect_with_another_state_id_purges_at_once_test() ->
++	with_hold(5000, fun() ->
++		S1 = down("epdg-a.epc.example", up("epdg-a.epc.example", 7, tracker())),
++		S2 = up("epdg-a.epc.example", 8, S1),
++		?assertEqual({purged, "epdg-a.epc.example", restarted}, no_purge()),
++		%% the hold timer is gone with the reconnect
++		?assertEqual(none, no_purge()),
++		%% the new state id is the one to compare with now
++		S3 = down("epdg-a.epc.example", S2),
++		_ = up("epdg-a.epc.example", 8, S3),
++		?assertEqual(none, no_purge())
++	end).
++
++restart_is_found_with_the_hold_purge_off_test() ->
++	with_hold(0, fun() ->
++		S1 = down("epdg-a.epc.example", up("epdg-a.epc.example", 7, tracker())),
++		_ = up("epdg-a.epc.example", 8, S1),
++		?assertEqual({purged, "epdg-a.epc.example", restarted}, no_purge())
++	end).
++
++no_reconnect_within_hold_purges_after_the_timer_test() ->
++	with_hold(30, fun() ->
++		S1 = down("epdg-a.epc.example", up("epdg-a.epc.example", 7, tracker())),
++		?assertEqual(none, no_purge_for(10)),
++		S2 = expire(S1),
++		?assertEqual({purged, "epdg-a.epc.example", hold_expired}, no_purge()),
++		%% purged once; the sessions are gone, a later restart finds nothing to purge again
++		_ = up("epdg-a.epc.example", 8, S2),
++		?assertEqual(none, no_purge())
++	end).
++
++no_purge_for(Ms) ->
++	receive {purged, Host, Reason} -> {purged, Host, Reason} after Ms -> none end.
++
++hold_zero_turns_the_timer_purge_off_test() ->
++	with_hold(0, fun() ->
++		S1 = down("epdg-a.epc.example", up("epdg-a.epc.example", 7, tracker())),
++		?assertMatch(#{up := false, timer := undefined}, maps:get("epdg-a.epc.example", S1#swm_state.peers)),
++		receive {peer_hold_expired, _, _} -> error(timer_started) after 100 -> ok end,
++		?assertEqual(none, no_purge())
++	end).
++
++default_hold_is_the_failover_time_test() ->
++	application:unset_env(?ENV_APP_NAME, swm_peer_hold_ms),
++	?assertEqual(99000, hold_ms()),
++	with_hold(-5, fun() -> ?assertEqual(99000, hold_ms()) end),
++	with_hold(abc, fun() -> ?assertEqual(99000, hold_ms()) end),
++	with_hold(0, fun() -> ?assertEqual(0, hold_ms()) end).
++
++reconnect_cancels_a_stale_timer_test() ->
++	with_hold(20, fun() ->
++		S1 = down("epdg-a.epc.example", up("epdg-a.epc.example", 7, tracker())),
++		%% the timer message is already in the mailbox when the peer comes back
++		timer:sleep(100),
++		S2 = up("epdg-a.epc.example", 7, S1),
++		receive {peer_hold_expired, _, _} = Msg -> _ = info(Msg, S2) after 0 -> error(no_hold_timer) end,
++		?assertEqual(none, no_purge())
++	end).
++
++peers_are_tracked_independently_test() ->
++	with_hold(200, fun() ->
++		S0 = up("epdg-b.epc.example", 5, up("epdg-a.epc.example", 7, tracker())),
++		S1 = down("epdg-a.epc.example", S0),
++		%% B restarts while A is away
++		S2 = down("epdg-b.epc.example", S1),
++		S3 = up("epdg-b.epc.example", 6, S2),
++		?assertEqual({purged, "epdg-b.epc.example", restarted}, no_purge()),
++		%% only A is left to expire
++		_ = expire(S3),
++		?assertEqual({purged, "epdg-a.epc.example", hold_expired}, no_purge()),
++		?assertEqual(none, no_purge())
++	end).
++
++origin_host_is_matched_without_case_and_as_binary_test() ->
++	with_hold(5000, fun() ->
++		S1 = down(<<"EPDG-A.epc.example">>, up("epdg-a.epc.example", 7, tracker())),
++		_ = up("Epdg-A.epc.example", 8, S1),
++		?assertMatch({purged, _, restarted}, no_purge())
++	end).
++
+ -endif.
+diff -ruN a/src/aaa_diameter_swm_cb.erl b/src/aaa_diameter_swm_cb.erl
+--- a/src/aaa_diameter_swm_cb.erl	2026-12-28 19:27:11.598010782 +0000
++++ b/src/aaa_diameter_swm_cb.erl	2026-12-28 19:27:11.613053597 +0000
+@@ -26,14 +26,29 @@
+ -define(EAP_CODE_FAILURE, 4).
+ -define(EAP_TYPE_AKA, 23).
+ 
++%% The peer tracker (aaa_diameter_swm) decides about the SWm sessions of the
++%% ePDG: here only a cast, these callbacks run in the Diameter service.
+ peer_up(_SvcName, Peer, State) ->
+ 	lager:info("SWm peer up: ~p~n", [Peer]),
++	{Host, Osi} = peer_identity(Peer),
++	aaa_diameter_swm:peer_up(Host, Osi, erlang:monotonic_time()),
+ 	State.
+ 
+ peer_down(_SvcName, Peer, State) ->
+ 	lager:info("SWm peer down: ~p~n", [Peer]),
++	{Host, _Osi} = peer_identity(Peer),
++	aaa_diameter_swm:peer_down(Host),
+ 	State.
+ 
++%% The peer's Origin-Host and Origin-State-Id (integer, undefined if it sent none)
++%% from the capabilities exchange.
++peer_identity({_PeerRef, #diameter_caps{origin_host = {_, Host}, origin_state_id = {_, Osi}}}) ->
++	{Host, origin_state_id(Osi)}.
++
++origin_state_id([Id | _]) when is_integer(Id) -> Id;
++origin_state_id(Id) when is_integer(Id) -> Id;
++origin_state_id(_) -> undefined.
++
+ pick_peer([Peer | _], _, _SvcName, _State) ->
+ 	{ok, Peer}.
+ 
+diff -ruN a/src/aaa_ue_fsm.erl b/src/aaa_ue_fsm.erl
+--- a/src/aaa_ue_fsm.erl	2026-12-28 19:27:11.598505350 +0000
++++ b/src/aaa_ue_fsm.erl	2026-12-28 19:27:11.613583461 +0000
+@@ -45,7 +45,7 @@
+ 
+ -export([start/1, stop/1]).
+ -export([init/1,callback_mode/0, handle_event/4, format_status/1,terminate/3]).
+--export([get_server_name_by_imsi/1, get_pid_by_imsi/1]).
++-export([get_server_name_by_imsi/1, get_pid_by_imsi/1, all_pids/0, purge_swm_sessions/3]).
+ -export([usable_mip6_agent_info/1]).
+ -export([ev_rx_access_auth_request/2, ev_rx_access_auth_complete/2,
+          ev_rx_access_reauth_answer/2, ev_rx_access_auth_request_cmd/2,
+@@ -64,6 +64,7 @@
+          state_dereg_net_initiated_wait_swm_asa/3]).
+ 
+ -define(TIMEOUT_VAL_WAIT_S6b_ANSWER, 10000).
++-define(TIMEOUT_VAL_PEER_PURGE, 30000).
+ -define(TIMEOUT_VAL_WAIT_SWm_ANSWER, 10000).
+ -define(TIMEOUT_VAL_WAIT_S6b_AAR_AUTH, 30000).
+ %% A login whose UE does not answer the EAP challenge within this time is abandoned.
+@@ -90,6 +91,9 @@
+ 	        %% 7.1.2.1.1), keyed by the SWm Session-Id: #{apn => APN,
+ 	        %% nai => permanent NAI, epdg => access_gateway_host}.
+ 	        swm_sessions = #{}         :: map(),
++	        %% Monotonic time at which each SWm session was added, by Session-Id
++	        %% (see purge_swm_sessions/3).
++	        swm_added = #{}            :: map(),
+ 	        %% Access STR waiting for its SAR USER_DEREGISTRATION answer.
+ 	        str_pending                :: {swm | sta, SessionId :: term()} | undefined,
+ 	        %% SAR USER_DEREGISTRATION is due if the login in progress does not
+@@ -118,6 +122,26 @@
+         ServerName = get_server_name_by_imsi(Imsi),
+         whereis(ServerName).
+ 
++%% The pids of all UE FSMs (registered as aaa_ue_fsm_<imsi>).
++all_pids() ->
++        Prefix = atom_to_list(?NAME) ++ "_",
++        [Pid || Name <- registered(),
++                lists:prefix(Prefix, atom_to_list(Name)),
++                Pid <- [whereis(Name)], is_pid(Pid)].
++
++%% The ePDG with Diameter Origin-Host OriginHost is gone (see aaa_diameter_swm,
++%% swm_peer_hold_ms): end its SWm sessions that were added before Before
++%% (erlang:monotonic_time()) like an SWm STR from that ePDG, without an STA.
++%% Sessions added later belong to a new connection of the ePDG. Returns {ok, N},
++%% N = number of sessions ended.
++purge_swm_sessions(Pid, OriginHost, Before) ->
++        try
++                gen_statem:call(Pid, {rx_swm_peer_lost, OriginHost, Before}, ?TIMEOUT_VAL_PEER_PURGE)
++        catch
++        exit:Err ->
++                {error, Err}
++        end.
++
+ start(Imsi) ->
+         ServerName = get_server_name_by_imsi(Imsi),
+         lager:info("ue_fsm start_link(~p)~n", [ServerName]),
+@@ -421,7 +445,10 @@
+         Session = #{apn => Data#ue_fsm_data.apn,
+                     nai => permanent_nai(Data),
+                     epdg => Data#ue_fsm_data.access_gateway_host},
+-        Data#ue_fsm_data{swm_sessions = maps:put(conv:session_id(SessionId), Session, Sessions)};
++        Id = conv:session_id(SessionId),
++        Added = maps:with(maps:keys(Sessions), Data#ue_fsm_data.swm_added),
++        Data#ue_fsm_data{swm_sessions = maps:put(Id, Session, Sessions),
++                         swm_added = maps:put(Id, erlang:monotonic_time(), Added)};
+ add_access_session(Data) ->
+         Data#ue_fsm_data{access_sess_active = true}.
+ 
+@@ -432,6 +459,28 @@
+ access_sess_active(#ue_fsm_data{access_sess_active = StaActive, swm_sessions = SwmSessions}) ->
+         StaActive orelse map_size(SwmSessions) > 0.
+ 
++%% Remove the SWm sessions of the ePDG with Origin-Host Host that were added
++%% before Before. A session without a time stamp counts as old. {N, Data1}.
++take_peer_sessions(Host, Before, #ue_fsm_data{swm_sessions = Sessions, swm_added = Added} = Data) ->
++        Gone = [Id || {Id, #{epdg := #{origin_host := EpdgHost}}} <- maps:to_list(Sessions),
++                      same_host(EpdgHost, Host),
++                      added_before(maps:get(Id, Added, undefined), Before)],
++        {length(Gone), Data#ue_fsm_data{swm_sessions = maps:without(Gone, Sessions),
++                                         swm_added = maps:without(Gone, Added)}}.
++
++%% Diameter identities compare without regard to case.
++same_host(A, B) ->
++        HostA = host_string(A),
++        HostA =/= "" andalso string:lowercase(HostA) =:= string:lowercase(host_string(B)).
++
++host_string(Host) when is_binary(Host) -> binary_to_list(Host);
++host_string(Host) when is_list(Host) -> Host;
++host_string(_) -> "".
++
++added_before(undefined, _Before) -> true;
++added_before(_Added, undefined) -> true;
++added_before(Added, Before) -> Added < Before.
++
+ %% Remove the session named by an access STR. An SWm STR must name an active
+ %% session of the user (TS 29.273 7.1.2.3.2).
+ take_access_session(swm, SessionId, #ue_fsm_data{swm_sessions = Sessions} = Data) ->
+@@ -1059,6 +1108,18 @@
+                 end,
+         {keep_state, Data, [{reply,From,Reply}]};
+ 
++%% The ePDG of some SWm sessions is gone. As an STR during a login: the
++%% deregistration, if it was the last session, waits for the result of the login.
++state_new({call, From}, {rx_swm_peer_lost, Host, Before}, Data) ->
++        case take_peer_sessions(Host, Before, Data) of
++        {0, _} ->
++                {keep_state, Data, [{reply,From,{ok, 0}}]};
++        {N, Data1} ->
++                lager:info("ue_fsm state_new event=rx_swm_peer_lost imsi=~p: ~p SWm session(s) released~n",
++                           [Data#ue_fsm_data.imsi, N]),
++                {keep_state, session_ended_during_login(Data1), [{reply,From,{ok, N}}]}
++        end;
++
+ state_new({call, From}, rx_swx_rtr, Data) ->
+         lager:info("ue_fsm state_new event=rx_swx_rtr ~p~n", [aaa_log:safe(Data)]),
+         handle_swx_rtr_during_login(From, Data, fun() -> ok end).
+@@ -1183,6 +1244,29 @@
+                 release_access_session(From, AccessIf, SessionId, Data1)
+         end;
+ 
++%% The ePDG of some SWm sessions is gone: as an SWm STR from it for each of
++%% them, but nothing is answered (the ePDG is not there to get an STA).
++state_authenticated({call, From}, {rx_swm_peer_lost, Host, Before}, Data) ->
++        case take_peer_sessions(Host, Before, Data) of
++        {0, _} ->
++                {keep_state, Data, [{reply,From,{ok, 0}}]};
++        {N, Data1} ->
++                lager:info("ue_fsm state_authenticated event=rx_swm_peer_lost imsi=~p: ~p SWm session(s) released~n",
++                           [Data#ue_fsm_data.imsi, N]),
++                case any_sess_active(Data1) of
++                true -> %% Other sessions are still active, nothing goes to the HSS
++                        {keep_state, Data1, [{reply,From,{ok, N}}]};
++                false ->
++                        case tx_deregistration(Data1) of
++                        ok ->   {next_state, state_authenticated_wait_swx_saa,
++                                 Data1#ue_fsm_data{str_pending = undefined, s6b_resp_pid = undefined},
++                                 [{reply,From,{ok, N}}]};
++                        {error, _Err} ->
++                                {next_state, state_new, retry_deregistration(Data1), [{reply,From,{ok, N}}]}
++                        end
++                end
++        end;
++
+ %% TS 29.273 9.1.2.3.3: release only the S6b session named by the STR.
+ state_authenticated({call, {Pid, _Tag} = From}, {rx_s6b_str, SessionId}, Data) ->
+         lager:info("ue_fsm state_authenticated event=rx_s6b_str SessionId=~p, ~p~n", [SessionId, aaa_log:safe(Data)]),
+@@ -1480,6 +1564,7 @@
+ swx_wait_action(rx_s6b_str) -> postpone;
+ swx_wait_action(rx_access_auth_request) -> postpone;
+ swx_wait_action(rx_access_session_termination) -> postpone;
++swx_wait_action(rx_swm_peer_lost) -> postpone;
+ %% It belongs to an earlier challenge than the one being prepared or answered.
+ swx_wait_action(rx_access_auth_failure) -> ack;
+ swx_wait_action(rx_access_reauth_answer) -> ack;
+@@ -1537,6 +1622,9 @@
+         {_Session, Rest} -> {{ok, #epdg_dia_rc{result_code = 2001}}, Data#ue_fsm_data{s6b_sessions = Rest}};
+         error -> {{error, 5002}, Data} %% UNKNOWN_SESSION_ID
+         end;
++handle_event_during_net_dereg({rx_swm_peer_lost, Host, Before}, Data) ->
++        {N, Data1} = take_peer_sessions(Host, Before, Data),
++        {{ok, N}, Data1};
+ handle_event_during_net_dereg(rx_swx_rtr, Data) ->
+         %% We are already tearing down in an ordered manner, accept and do nothing.
+         {{error, dereg_in_progress}, Data};
+@@ -3284,4 +3372,140 @@
+         ?assertEqual(["s6b;new"], maps:keys(Data1#ue_fsm_data.s6b_sessions)),
+         ?assertEqual(Data#ue_fsm_data.swm_sessions, Data1#ue_fsm_data.swm_sessions).
+ 
++%% The ePDG of SWm sessions is gone (SWm peer loss).
++epdg_a() ->
++        #{origin_host => "epdg-a.epc.example", origin_realm => "epc.example", peer => "epdg-a.epc.example"}.
++epdg_b() ->
++        #{origin_host => "epdg-b.epc.example", origin_realm => "epc.example", peer => "dra.epc.example"}.
++swm_session_of(Apn, Epdg) ->
++        #{apn => Apn, nai => "311435300070580@nai.epc.example", epdg => Epdg}.
++
++peer_lost_data(Sessions) ->
++        (authenticated_data())#ue_fsm_data{s6b_sessions = #{}, swm_sessions = Sessions}.
++
++peer_lost(Host, Data) ->
++        From = {self(), make_ref()},
++        {From, state_authenticated({call, From}, {rx_swm_peer_lost, Host, erlang:monotonic_time()}, Data)}.
++
++peer_lost_last_session_deregisters_without_an_sta_test() ->
++        with_fake_swx(fun() -> with_fake_swm(fun() ->
++                Data = peer_lost_data(#{<<"epdg;1">> => swm_session_of("ims", epdg_a())}),
++                {From, {next_state, state_authenticated_wait_swx_saa, Data1, [{reply, From, {ok, 1}}]}} =
++                        peer_lost("epdg-a.epc.example", Data),
++                ?assertMatch({sar, {"311435300070580", 5, _, [], #{}}}, expect_swx_call()),
++                ?assertEqual(#{}, Data1#ue_fsm_data.swm_sessions),
++                ?assertEqual(undefined, Data1#ue_fsm_data.str_pending),
++                {next_state, state_new, Data2, _} =
++                        state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, {ok, 5, #{}}}, Data1),
++                ?assertEqual(false, access_sess_active(Data2)),
++                %% no STA, no further SWx
++                ?assertEqual(no_swm_call, expect_swm_call()),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end) end).
++
++peer_lost_with_other_sessions_left_does_not_touch_the_hss_test() ->
++        with_fake_swx(fun() ->
++                %% another SWm session of another ePDG
++                Two = peer_lost_data(#{<<"epdg;1">> => swm_session_of("ims", epdg_a()),
++                                       <<"epdg;2">> => swm_session_of("ims", epdg_b())}),
++                {From, {keep_state, Data1, [{reply, From, {ok, 1}}]}} = peer_lost("epdg-a.epc.example", Two),
++                ?assertEqual([<<"epdg;2">>], maps:keys(Data1#ue_fsm_data.swm_sessions)),
++                %% an S6b session
++                Three = (peer_lost_data(#{<<"epdg;1">> => swm_session_of("ims", epdg_a())}))#ue_fsm_data{
++                          s6b_sessions = #{"s6b;1" => ims_session()}},
++                {_, {keep_state, Data2, [{reply, _, {ok, 1}}]}} = peer_lost("epdg-a.epc.example", Three),
++                ?assertEqual(#{}, Data2#ue_fsm_data.swm_sessions),
++                ?assertEqual(Three#ue_fsm_data.s6b_sessions, Data2#ue_fsm_data.s6b_sessions),
++                %% an STa session
++                Sta = (peer_lost_data(#{<<"epdg;1">> => swm_session_of("ims", epdg_a())}))#ue_fsm_data{
++                        access_sess_active = true},
++                {_, {keep_state, _, [{reply, _, {ok, 1}}]}} = peer_lost("epdg-a.epc.example", Sta),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end).
++
++peer_lost_ends_only_the_sessions_of_the_named_peer_test() ->
++        with_fake_swx(fun() ->
++                Before = erlang:monotonic_time(),
++                Data = (peer_lost_data(#{<<"a;1">> => swm_session_of("ims", epdg_a()),
++                                         <<"a;2">> => swm_session_of("internet", epdg_a()),
++                                         <<"a;new">> => swm_session_of("ims", epdg_a()),
++                                         <<"b;1">> => swm_session_of("ims", epdg_b()),
++                                         <<"x;1">> => swm_session("ims"),
++                                         <<"s;1">> => swm_session_of("ims", "epdg-a.epc.example"),
++                                         <<"u;1">> => swm_session_of("ims", undefined)}))#ue_fsm_data{
++                         swm_added = #{<<"a;new">> => Before + 1}},
++                From = {self(), make_ref()},
++                %% case and binary Origin-Host do not matter
++                {keep_state, Data1, [{reply, From, {ok, 2}}]} =
++                        state_authenticated({call, From}, {rx_swm_peer_lost, <<"EPDG-A.epc.example">>, Before}, Data),
++                %% a session added after the peer came back stays, sessions of other hosts too
++                ?assertEqual([<<"a;new">>, <<"b;1">>, <<"s;1">>, <<"u;1">>, <<"x;1">>],
++                             lists:sort(maps:keys(Data1#ue_fsm_data.swm_sessions))),
++                ?assertEqual(#{<<"a;new">> => Before + 1}, Data1#ue_fsm_data.swm_added),
++                %% nothing to end: nothing changes
++                {keep_state, Data1, [{reply, From, {ok, 0}}]} =
++                        state_authenticated({call, From}, {rx_swm_peer_lost, "epdg-c.epc.example", Before}, Data1),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end).
++
++peer_lost_is_postponed_while_an_swx_answer_is_pending_test() ->
++        Data = peer_lost_data(#{<<"epdg;1">> => swm_session_of("ims", epdg_a())}),
++        From = {self(), make_ref()},
++        Ev = {rx_swm_peer_lost, "epdg-a.epc.example", erlang:monotonic_time()},
++        lists:foreach(
++          fun(State) ->
++                  ?assertEqual({keep_state, Data, [postpone]}, ?MODULE:State({call, From}, Ev, Data))
++          end,
++          [state_wait_swx_maa, state_wait_swx_saa, state_authenticated_wait_swx_saa]).
++
++peer_lost_during_a_login_defers_the_deregistration_test() ->
++        with_fake_swx(fun() ->
++                Data = peer_lost_data(#{<<"epdg;1">> => swm_session_of("ims", epdg_a())}),
++                From = {self(), make_ref()},
++                {keep_state, Data1, [{reply, From, {ok, 1}}]} =
++                        state_new({call, From}, {rx_swm_peer_lost, "epdg-a.epc.example", erlang:monotonic_time()}, Data),
++                ?assertEqual(#{}, Data1#ue_fsm_data.swm_sessions),
++                ?assertEqual(true, Data1#ue_fsm_data.dereg_due),
++                ?assertEqual({keep_state, Data1, [{reply, From, {ok, 0}}]},
++                             state_new({call, From}, {rx_swm_peer_lost, "epdg-a.epc.example", erlang:monotonic_time()}, Data1)),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end).
++
++peer_lost_during_net_initiated_deregistration_only_removes_test() ->
++        with_fake_swx(fun() ->
++                Data = peer_lost_data(#{<<"a;1">> => swm_session_of("ims", epdg_a()),
++                                        <<"b;1">> => swm_session_of("ims", epdg_b())}),
++                {{ok, 1}, Data1} = handle_event_during_net_dereg(
++                                     {rx_swm_peer_lost, "epdg-a.epc.example", erlang:monotonic_time()}, Data),
++                ?assertEqual([<<"b;1">>], maps:keys(Data1#ue_fsm_data.swm_sessions)),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end).
++
++%% The sessions of a login carry the time they were added.
++swm_login_stamps_the_session_and_prunes_old_stamps_test() ->
++        Before = erlang:monotonic_time(),
++        Data = (swm_login_data())#ue_fsm_data{swm_added = #{<<"gone;1">> => Before, <<"epdg;1">> => Before}},
++        Data1 = add_access_session(Data),
++        ?assertEqual([<<"epdg;1">>, <<"epdg;2">>], lists:sort(maps:keys(Data1#ue_fsm_data.swm_added))),
++        ?assert(maps:get(<<"epdg;2">>, Data1#ue_fsm_data.swm_added) >= Before).
++
++%% End to end through a real FSM process.
++purge_swm_sessions_through_the_fsm_test() ->
++        with_fake_swx(fun() ->
++                Imsi = "311435300070581",
++                {ok, Pid} = start(Imsi),
++                try
++                        Data = (peer_lost_data(#{<<"a;1">> => swm_session_of("ims", epdg_a()),
++                                                 <<"b;1">> => swm_session_of("ims", epdg_b())}))#ue_fsm_data{imsi = Imsi},
++                        _ = sys:replace_state(Pid, fun(_) -> {state_authenticated, Data} end),
++                        ?assert(lists:member(Pid, all_pids())),
++                        ?assertEqual({ok, 1}, purge_swm_sessions(Pid, "epdg-a.epc.example", erlang:monotonic_time())),
++                        {state_authenticated, Data1} = sys:get_state(Pid),
++                        ?assertEqual([<<"b;1">>], maps:keys(Data1#ue_fsm_data.swm_sessions)),
++                        ?assertEqual(no_swx_call, expect_swx_call())
++                after
++                        stop(Pid)
++                end
++        end).
++
+ -endif.

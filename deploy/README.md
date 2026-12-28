@@ -11,10 +11,26 @@ All addresses below are documentation addresses: use your own.
 | Container | Image | Built from | Listens on |
 | --- | --- | --- | --- |
 | `epdg` | `easycore-epdg:<commit>` | this repository, at the checked-out commit (`deploy/epdg/Dockerfile`) | `EPDG_IP`: UDP 500 and 4500 (SWu), UDP 2123 and 2152 (S2b), TCP 8080 is not here: the admin API binds `127.0.0.1` |
-| `aaa` | `easycore-epdg-aaa:<pin>` | [vectorcore-aaa](https://github.com/vectorcore-mobile/vectorcore-aaa), vendored in `deploy/aaa/upstream` at the commit `deploy/aaa/upstream/UPSTREAM` names (AGPL-3.0, `COPYING`) | `AAA_IP`: TCP 3868 (SWm from the ePDG, SWx with the HSS, S6b from the PGW) |
+| `aaa` | `easycore-epdg-aaa:<pin>-<hash>` | [vectorcore-aaa](https://github.com/vectorcore-mobile/vectorcore-aaa), vendored in `deploy/aaa/upstream` at the commit `deploy/aaa/upstream/UPSTREAM` names (AGPL-3.0, `COPYING`), with the kit's patches `deploy/aaa/patches/*.patch`; `<hash>` is 8 hex of the Dockerfile and the patches, so a changed patch builds a new image | `AAA_IP`: TCP 3868 (SWm from the ePDG, SWx with the HSS, S6b from the PGW) |
 
 Both images are built on the host by `install.sh`. Nothing is pulled from a registry except the base images
 (`golang`, `debian`, `erlang`) and the AAA's rebar3 dependencies.
+
+The AAA's patches (`deploy/aaa/patches`, applied in name order by the Dockerfile; the build fails if one does not apply):
+
+- `0001` adds tests only: an S6b STR for a superseded session (the SMF sends the old session's STR after the new
+  session's AAR for the same IMSI and APN) ends that Session-Id only and keeps the PGW registration the new AAR made.
+- `0002` **SWm peer loss** (`swm_peer_hold_ms`). When an ePDG's Diameter connection to the AAA goes away, the AAA does
+  not end its SWm sessions at once: the ePDG may only be failing over or reconnecting. It ends them when that ePDG
+  reconnects with a different Origin-State-Id (it restarted and lost its sessions; at once, when the new connection is
+  up), or when it stays disconnected longer than `swm_peer_hold_ms` (milliseconds, `vectorcore_aaa` section of
+  `aaa.config`, default 99000: the EasyCore-HA failover time, peer lost 3 s + confirm 6 s + promotion deadline 90 s;
+  0 turns the timed purge off, the Origin-State-Id rule stays). A reconnect inside the hold with the same
+  Origin-State-Id, or without one, ends nothing. Ending a session works like an SWm STR without the STA; the user's
+  last session also sends SWx SAR USER_DEREGISTRATION to the HSS. Each purge logs one line with the peer, the reason
+  (restarted or hold expired) and the number of sessions. Peers are told apart by Origin-Host: with
+  `SWM_IDENTITY=node` each node of a pair is its own peer. The AAA accepts one connection per Origin-Host; a second CER
+  with the same one is refused (4003) until the old connection is gone, which the ePDG's reconnect backoff rides out.
 
 ```
 Phone ── SWu (IKEv2, EAP-AKA, IPsec) ──▶ epdg ── S2b (GTPv2-C, GTP-U) ──▶ core SMF/PGW-C, UPF

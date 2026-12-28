@@ -15,6 +15,8 @@
      {apps, [swm, swx]},
      {peers, [{peer1, tcp}]}
     ]},
+   %% ms an ePDG may stay disconnected before its SWm sessions are ended (0 = never; a restarted ePDG, seen by its Origin-State-Id, is purged at once)
+   {swm_peer_hold_ms, 99000},
    {eap_aka_prime_network_name, "wlan.example"}
   ]},
  {lager, [

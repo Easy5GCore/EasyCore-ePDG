@@ -2,7 +2,10 @@
 # Development tool: refreshes deploy/aaa/upstream from vectorcore-aaa at PIN.
 # Only what the build needs is kept: the Erlang sources, the Diameter
 # dictionaries, rebar.config/rebar.lock, the licence, the notice and the
-# README. The sample config (it carries upstream's own addresses), the logs
+# README. Local changes to the vendored source live in deploy/aaa/patches/*.patch
+# (applied by the Dockerfile with patch -p1 in name order) and must still apply
+# after a refresh: check the build, and rebase a patch that no longer applies.
+# The sample config (it carries upstream's own addresses), the logs
 # and the images are left out. After a refresh: rebuild the image
 # (deploy/install.sh builds it when the tag is new) and run a Wi-Fi attach.
 set -euo pipefail

@@ -45,7 +45,13 @@ VERSION=$(sed -n 's/^VERSION?=//p' "$ROOT/Makefile")+easycore.$REV
 AAA_PIN=$(sed -n 's/^pin=//p' "$D/aaa/upstream/UPSTREAM")
 [[ $AAA_PIN =~ ^[0-9a-f]{40}$ ]] || die "deploy/aaa/upstream/UPSTREAM names no pin"
 EPDG_IMAGE=easycore-epdg:$REV
-AAA_IMAGE=easycore-epdg-aaa:${AAA_PIN:0:12}
+# the AAA tag: the pin and a hash of the Dockerfile and aaa/patches/*.patch (the same as deploy/lib.sh aaa_tag)
+AAA_HASH=$(for f in "$D/aaa/Dockerfile" "$D"/aaa/patches/*.patch; do
+	[ -f "$f" ] || continue
+	printf '%s\n' "${f##*/}"
+	cat "$f"
+done | sha256sum | cut -c1-8)
+AAA_IMAGE=easycore-epdg-aaa:${AAA_PIN:0:12}-$AAA_HASH
 GO_IMAGE=$(sed -n 's/^GO_IMAGE=//p' "$D/pair.pin")
 command -v docker >/dev/null || die "docker is needed (docker build, docker save)"
 

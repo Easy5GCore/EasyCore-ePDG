@@ -1,0 +1,125 @@
+diff -ruN a/src/aaa_ue_fsm.erl b/src/aaa_ue_fsm.erl
+--- a/src/aaa_ue_fsm.erl	2026-12-28 19:27:11.523707321 +0000
++++ b/src/aaa_ue_fsm.erl	2026-12-28 19:27:11.537774683 +0000
+@@ -3167,4 +3167,121 @@
+                 ?assertEqual(true, stopped(Pid))
+         end).
+ 
++%% S6b STR of a superseded session: the SMF sends the AAR of the new session
++%% (another ePDG node) first and the STR of the old one after it.
++sbi_old() -> #{apn => "ims", nai => s6b_nai(), agent_info => pgw_agent_info(), vni => [], pgw => undefined}.
++sbi_new() -> #{apn => "ims", nai => s6b_nai(), agent_info => pgw_agent_info(), vni => [], pgw => undefined}.
++
++replace_data() ->
++        (authenticated_data())#ue_fsm_data{swm_sessions = #{<<"epdg-a;1">> => swm_session("ims"),
++                                                            <<"epdg-b;1">> => swm_session("ims")},
++                                           s6b_sessions = #{"s6b;old" => sbi_old()}}.
++
++replace_aar() ->
++        {rx_s6b_aar, "s6b;new", s6b_nai(), "ims", pgw_agent_info(), [], [], undefined}.
++
++s6b_str_event(SessionId) -> {rx_s6b_str, SessionId}.
++
++s6b_aar_then_str_of_old_session_keeps_new_session_test() ->
++        with_fake_swx(fun() ->
++                Data = replace_data(),
++                From = {self(), make_ref()},
++                {next_state, state_authenticated_wait_swx_saa, Data1, _} =
++                        state_authenticated({call, From}, replace_aar(), Data),
++                ?assertMatch({sar, {_, 13, "ims", _, _}}, expect_swx_call()), %% PGW_UPDATE
++                %% the STR of the old session waits for the SAA
++                ?assertEqual({keep_state, Data1, [postpone]},
++                             state_authenticated_wait_swx_saa({call, From}, s6b_str_event("s6b;old"), Data1)),
++                {next_state, state_authenticated, Data2, _} =
++                        state_authenticated_wait_swx_saa({call, From},
++                                                         {rx_swx_saa, {ok, 13, #{non_3gpp_user_data => []}}}, Data1),
++                ?assertEqual(["s6b;new", "s6b;old"], lists:sort(maps:keys(Data2#ue_fsm_data.s6b_sessions))),
++                ?assertMatch(#epdg_dia_rc{result_code = 2001}, expect_s6b_aaa()),
++                %% the postponed STR is handled in the state the SAA led to
++                {keep_state, Data3, [{reply, From, {ok, #epdg_dia_rc{result_code = 2001}}}]} =
++                        state_authenticated({call, From}, s6b_str_event("s6b;old"), Data2),
++                ?assertEqual(["s6b;new"], maps:keys(Data3#ue_fsm_data.s6b_sessions)),
++                ?assertEqual(undefined, Data3#ue_fsm_data.s6b_pending),
++                ?assertEqual(Data2#ue_fsm_data.swm_sessions, Data3#ue_fsm_data.swm_sessions),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end).
++
++s6b_str_of_old_session_after_new_session_is_active_test() ->
++        with_fake_swx(fun() ->
++                Data = (replace_data())#ue_fsm_data{
++                         s6b_sessions = #{"s6b;old" => sbi_old(), "s6b;new" => sbi_new()}},
++                From = {self(), make_ref()},
++                %% the old node's SWm session is still there ...
++                {keep_state, Data1, [{reply, From, {ok, #epdg_dia_rc{result_code = 2001}}}]} =
++                        state_authenticated({call, From}, s6b_str_event("s6b;old"), Data),
++                ?assertEqual(["s6b;new"], maps:keys(Data1#ue_fsm_data.s6b_sessions)),
++                ?assertEqual(Data#ue_fsm_data.s6b_resp_pid, Data1#ue_fsm_data.s6b_resp_pid),
++                ?assertEqual(Data#ue_fsm_data.s6b_authz, Data1#ue_fsm_data.s6b_authz),
++                %% ... or already gone
++                Gone = Data#ue_fsm_data{swm_sessions = #{}},
++                {keep_state, Data2, [{reply, From, {ok, #epdg_dia_rc{result_code = 2001}}}]} =
++                        state_authenticated({call, From}, s6b_str_event("s6b;old"), Gone),
++                ?assertEqual(["s6b;new"], maps:keys(Data2#ue_fsm_data.s6b_sessions)),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end).
++
++s6b_str_of_old_session_when_the_pgw_update_failed_test() ->
++        with_fake_swx(fun() ->
++                From = {self(), make_ref()},
++                Pending = (pgw_update_pending_data())#ue_fsm_data{
++                            swm_sessions = #{}, s6b_sessions = #{"s6b;old" => sbi_old()},
++                            s6b_pending = {"s6b;new", sbi_new()}},
++                Failed = {error, 13, #epdg_dia_rc{vendor_id = 10415, result_code = 5003}},
++                {next_state, state_authenticated, Data1, _} =
++                        state_authenticated_wait_swx_saa({call, From}, {rx_swx_saa, Failed}, Pending),
++                ?assertMatch(#epdg_dia_rc{result_code = 5003}, expect_s6b_aaa()),
++                ?assertEqual(["s6b;old"], maps:keys(Data1#ue_fsm_data.s6b_sessions)),
++                %% the update failed: the old session is the last one and ends as such
++                {next_state, state_authenticated_wait_swx_saa, _, _} =
++                        state_authenticated({call, From}, s6b_str_event("s6b;old"), Data1),
++                ?assertMatch({sar, {_, 5, _, _, _}}, expect_swx_call()),
++                %% with an SWm session left nothing goes to the HSS
++                Data2 = Data1#ue_fsm_data{swm_sessions = #{<<"epdg-a;1">> => swm_session("ims")}},
++                {keep_state, Data3, _} = state_authenticated({call, From}, s6b_str_event("s6b;old"), Data2),
++                ?assertEqual(#{}, Data3#ue_fsm_data.s6b_sessions),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end).
++
++s6b_str_of_the_last_session_deregisters_test() ->
++        with_fake_swx(fun() ->
++                Data = (replace_data())#ue_fsm_data{swm_sessions = #{},
++                                                    s6b_sessions = #{"s6b;new" => sbi_new()}},
++                From = {self(), make_ref()},
++                {next_state, state_authenticated_wait_swx_saa, Data1, [{reply, From, ok}]} =
++                        state_authenticated({call, From}, s6b_str_event("s6b;new"), Data),
++                ?assertMatch({sar, {"311435300070580", 5, _, _, _}}, expect_swx_call()),
++                ?assertEqual(self(), Data1#ue_fsm_data.s6b_resp_pid),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end).
++
++s6b_str_of_old_session_during_a_login_of_the_new_node_test() ->
++        with_fake_swx(fun() ->
++                From = {self(), make_ref()},
++                %% login of the new node in progress (state_new), new S6b session active
++                Data = (replace_data())#ue_fsm_data{swm_sessions = #{},
++                                                    s6b_sessions = #{"s6b;old" => sbi_old(), "s6b;new" => sbi_new()}},
++                {keep_state, Data1, [{reply, From, {ok, #epdg_dia_rc{result_code = 2001}}}]} =
++                        state_new({call, From}, s6b_str_event("s6b;old"), Data),
++                ?assertEqual(["s6b;new"], maps:keys(Data1#ue_fsm_data.s6b_sessions)),
++                ?assertEqual(false, Data1#ue_fsm_data.dereg_due),
++                ?assertEqual(no_swx_call, expect_swx_call()),
++                %% the new one was refused and the old is the last: the deregistration is due after the login
++                Old = Data#ue_fsm_data{s6b_sessions = #{"s6b;old" => sbi_old()}},
++                {keep_state, Data2, _} = state_new({call, From}, s6b_str_event("s6b;old"), Old),
++                ?assertEqual(true, Data2#ue_fsm_data.dereg_due),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end).
++
++s6b_str_of_old_session_during_net_initiated_deregistration_test() ->
++        Data = (replace_data())#ue_fsm_data{s6b_sessions = #{"s6b;old" => sbi_old(), "s6b;new" => sbi_new()}},
++        {{ok, #epdg_dia_rc{result_code = 2001}}, Data1} =
++                handle_event_during_net_dereg(s6b_str_event("s6b;old"), Data),
++        ?assertEqual(["s6b;new"], maps:keys(Data1#ue_fsm_data.s6b_sessions)),
++        ?assertEqual(Data#ue_fsm_data.swm_sessions, Data1#ue_fsm_data.swm_sessions).
++
+ -endif.
