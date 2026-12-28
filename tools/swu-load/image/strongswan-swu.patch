@@ -1,0 +1,45 @@
+diff -ru orig/src/libcharon/sa/ikev2/tasks/ike_auth.c strongswan-6.0.1/src/libcharon/sa/ikev2/tasks/ike_auth.c
+--- a/src/libcharon/sa/ikev2/tasks/ike_auth.c	2026-12-28 21:49:18.566867015 +0000
++++ a/src/libcharon/sa/ikev2/tasks/ike_auth.c	2026-12-28 21:59:11.355022636 +0000
+@@ -765,6 +765,23 @@
+ 				message->add_payload(message, (payload_t*)id_payload);
+ 			}
+ 		}
++		/* swu-load: send the APN as IDr (TS 24.302) while the responder is
++		 * authenticated by its own certificate identity */
++		if (!idr || idr->contains_wildcards(idr))
++		{
++			char *apn = lib->settings->get_str(lib->settings, "%s.swu_idr",
++											   NULL, lib->ns);
++			if (apn)
++			{
++				identification_t *apn_id;
++
++				apn_id = identification_create_from_string(apn);
++				id_payload = id_payload_create_from_identification(
++												PLV2_ID_RESPONDER, apn_id);
++				message->add_payload(message, (payload_t*)id_payload);
++				apn_id->destroy(apn_id);
++			}
++		}
+ 		/* add IDi */
+ 		cfg = this->ike_sa->get_auth_cfg(this->ike_sa, TRUE);
+ 		cfg->merge(cfg, get_auth_cfg(this, TRUE), TRUE);
+diff -ru orig/src/libcharon/sa/ikev2/tasks/ike_delete.c strongswan-6.0.1/src/libcharon/sa/ikev2/tasks/ike_delete.c
+--- a/src/libcharon/sa/ikev2/tasks/ike_delete.c	2026-12-28 21:49:18.565690234 +0000
++++ a/src/libcharon/sa/ikev2/tasks/ike_delete.c	2026-12-28 21:49:18.788942924 +0000
+@@ -65,6 +65,14 @@
+ 	delete_payload = delete_payload_create(PLV2_DELETE, PROTO_IKE);
+ 	message->add_payload(message, (payload_t*)delete_payload);
+ 
++	/* swu-load test responder: network-initiated release, TS 24.302 7.2.4.2 */
++	if (lib->settings->get_bool(lib->settings, "%s.swu_reactivation", FALSE,
++								lib->ns))
++	{
++		message->add_notify(message, FALSE, (notify_type_t)40961,
++							chunk_empty);
++	}
++
+ 	if (this->ike_sa->get_state(this->ike_sa) == IKE_REKEYED)
+ 	{	/* suppress events when deleting old or redundant SAs */
+ 		this->rekeyed = TRUE;
