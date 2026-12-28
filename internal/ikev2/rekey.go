@@ -485,6 +485,7 @@ func (s *Server) handleIKESARekey(conn *net.UDPConn, remote *net.UDPAddr, sa *ik
 		createdAt:     time.Now(),
 		lastSeen:      time.Now(),
 		localIP:       sa.localIP,
+		lst:           sa.lst,
 		imsi:          sa.imsi,
 		nai:           sa.nai,
 		apn:           sa.apn,

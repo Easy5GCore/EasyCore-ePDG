@@ -148,7 +148,10 @@ type ikeSA struct {
 
 	sessionID string // key in session.Manager
 
-	// localIP is the ePDG's outer IP used as the XFRM SA endpoint.
-	// Derived at IKE_SA_INIT time from routing toward remoteAddr.
+	// localIP is the ePDG's outer IP used as the XFRM SA endpoint: the address of the socket the IKE_SA_INIT
+	// arrived on (EasyCore), or for a wildcard socket the source of the route toward remoteAddr.
 	localIP net.IP
+	// lst is the SWu socket pair of the IKE_SA_INIT (EasyCore): requests of ours go out from it. nil in tests that
+	// set the server's sockets directly.
+	lst *listener
 }

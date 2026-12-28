@@ -58,6 +58,12 @@ type Server struct {
 	conn500v6  *net.UDPConn // IKEv2 port 500, IPv6 (nil unless ListenAddrV6 is set)
 	conn4500v6 *net.UDPConn // NAT-T port 4500, IPv6 (nil unless ListenAddrV6 is set)
 
+	// listeners is one socket pair per SWu address (EasyCore): conn500/conn4500 above are the first IPv4 pair and
+	// conn500v6/conn4500v6 the first IPv6 pair. Set in ListenAndServe and not changed after; byConn finds the pair a
+	// packet arrived on, so an IKE SA keeps the address the UE connected to.
+	listeners []*listener
+	byConn    map[*net.UDPConn]*listener
+
 	// Dependencies injected via Set* after construction.
 	swm      *swm.Client
 	sessions *session.Manager
@@ -86,8 +92,11 @@ type Server struct {
 type Config struct {
 	ListenAddr   string // e.g. "0.0.0.0"
 	ListenAddrV6 string // e.g. "::"; empty = IPv6 disabled
-	IKEPort      int    // 0 → 500
-	NATTPort     int    // 0 → 4500
+	// ListenAddrs, when set, replaces ListenAddr: one 500/4500 socket pair per address, each bound with IP_FREEBIND
+	// (EasyCore, multi-address SWu). ListenAddrV6 still adds its pair.
+	ListenAddrs []string
+	IKEPort     int // 0 → 500
+	NATTPort    int // 0 → 4500
 }
 
 func NewServer(cfg *Config, log *slog.Logger) *Server {
@@ -236,59 +245,43 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 	if nattP == 0 {
 		nattP = nattPort
 	}
-	addr500 := fmt.Sprintf("%s:%d", s.cfg.ListenAddr, ikeP)
-	addr4500 := fmt.Sprintf("%s:%d", s.cfg.ListenAddr, nattP)
-
-	var err error
-	s.conn500, err = net.ListenUDP("udp4", mustResolveUDP("udp4", addr500))
-	if err != nil {
-		return fmt.Errorf("ikev2: listen %s: %w", addr500, err)
+	var specs []listenSpec
+	if len(s.cfg.ListenAddrs) > 0 {
+		for _, a := range s.cfg.ListenAddrs {
+			specs = append(specs, listenSpec{addr: a, freebind: true})
+		}
+	} else {
+		specs = append(specs, listenSpec{addr: s.cfg.ListenAddr, network: "udp4"})
 	}
-	s.conn4500, err = net.ListenUDP("udp4", mustResolveUDP("udp4", addr4500))
-	if err != nil {
-		s.conn500.Close()
-		return fmt.Errorf("ikev2: listen %s: %w", addr4500, err)
-	}
-	if err := setUDPEncapESP(s.conn4500); err != nil {
-		s.conn500.Close()
-		s.conn4500.Close()
-		return fmt.Errorf("ikev2: set UDP_ENCAP_ESPINUDP on %s: %w", addr4500, err)
-	}
-
-	s.log.Info("IKEv2 listening", "ike", addr500, "natt", addr4500)
-
-	go s.readLoop(s.conn500, false)
-	go s.readLoop(s.conn4500, true)
-
 	if s.cfg.ListenAddrV6 != "" {
-		addr500v6 := fmt.Sprintf("[%s]:%d", s.cfg.ListenAddrV6, ikeP)
-		addr4500v6 := fmt.Sprintf("[%s]:%d", s.cfg.ListenAddrV6, nattP)
-
-		s.conn500v6, err = net.ListenUDP("udp6", mustResolveUDP("udp6", addr500v6))
+		specs = append(specs, listenSpec{addr: s.cfg.ListenAddrV6, network: "udp6"})
+	}
+	var lst []*listener
+	for _, sp := range specs {
+		l, err := openListener(sp, ikeP, nattP)
 		if err != nil {
-			s.conn500.Close()
-			s.conn4500.Close()
-			return fmt.Errorf("ikev2: listen %s: %w", addr500v6, err)
+			for _, o := range lst {
+				o.close()
+			}
+			return err
 		}
-		s.conn4500v6, err = net.ListenUDP("udp6", mustResolveUDP("udp6", addr4500v6))
-		if err != nil {
-			s.conn500.Close()
-			s.conn4500.Close()
-			s.conn500v6.Close()
-			return fmt.Errorf("ikev2: listen %s: %w", addr4500v6, err)
+		lst = append(lst, l)
+	}
+	s.listeners = lst
+	s.byConn = make(map[*net.UDPConn]*listener, 2*len(lst))
+	for _, l := range lst {
+		s.byConn[l.conn500], s.byConn[l.conn4500] = l, l
+		if l.v6 && s.conn500v6 == nil {
+			s.conn500v6, s.conn4500v6 = l.conn500, l.conn4500
+		} else if !l.v6 && s.conn500 == nil {
+			s.conn500, s.conn4500 = l.conn500, l.conn4500
 		}
-		if err := setUDPEncapESP(s.conn4500v6); err != nil {
-			s.conn500.Close()
-			s.conn4500.Close()
-			s.conn500v6.Close()
-			s.conn4500v6.Close()
-			return fmt.Errorf("ikev2: set UDP_ENCAP_ESPINUDP on %s: %w", addr4500v6, err)
-		}
-
-		s.log.Info("IKEv2 listening (IPv6)", "ike", addr500v6, "natt", addr4500v6)
-
-		go s.readLoop(s.conn500v6, false)
-		go s.readLoop(s.conn4500v6, true)
+	}
+	for _, l := range lst {
+		s.log.Info("IKEv2 listening", "ike", l.conn500.LocalAddr().String(), "natt", l.conn4500.LocalAddr().String(),
+			"ipv6", l.v6, "freebind", l.freebind)
+		go s.readLoop(l.conn500, false)
+		go s.readLoop(l.conn4500, true)
 	}
 
 	go s.reaperLoop()
@@ -297,17 +290,16 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 }
 
 func (s *Server) Close() {
-	if s.conn500 != nil {
-		s.conn500.Close()
+	if len(s.listeners) > 0 {
+		for _, l := range s.listeners {
+			l.close()
+		}
+		return
 	}
-	if s.conn4500 != nil {
-		s.conn4500.Close()
-	}
-	if s.conn500v6 != nil {
-		s.conn500v6.Close()
-	}
-	if s.conn4500v6 != nil {
-		s.conn4500v6.Close()
+	for _, c := range []*net.UDPConn{s.conn500, s.conn4500, s.conn500v6, s.conn4500v6} {
+		if c != nil {
+			c.Close()
+		}
 	}
 }
 
@@ -406,14 +398,6 @@ func (s *Server) deleteSA(spiI uint64) {
 	s.mu.Unlock()
 }
 
-func mustResolveUDP(network, addr string) *net.UDPAddr {
-	a, err := net.ResolveUDPAddr(network, addr)
-	if err != nil {
-		panic(err)
-	}
-	return a
-}
-
 // setUDPEncapESP sets UDP_ENCAP_ESPINUDP on the socket so the kernel routes
 // incoming ESP-in-UDP packets through XFRM instead of delivering them as plain UDP.
 func setUDPEncapESP(conn *net.UDPConn) error {
@@ -434,6 +418,9 @@ func setUDPEncapESP(conn *net.UDPConn) error {
 // isPort4500 reports whether conn is one of the NAT-T (port 4500) sockets, on
 // which every IKE message carries the non-ESP marker (RFC 3948 §2.2).
 func (s *Server) isPort4500(conn *net.UDPConn) bool {
+	if l := s.byConn[conn]; l != nil {
+		return conn == l.conn4500
+	}
 	return conn != nil && (conn == s.conn4500 || conn == s.conn4500v6)
 }
 
@@ -441,6 +428,13 @@ func (s *Server) isPort4500(conn *net.UDPConn) bool {
 // needs the non-ESP marker: port 4500 once the UE uses it for IKE, port 500
 // otherwise, in the UE's address family.
 func (s *Server) ikeConn(sa *ikeSA) (*net.UDPConn, bool) {
+	if l := sa.lst; l != nil {
+		// the pair of the address the UE connected to: our requests come from the address it knows
+		if sa.ikeOn4500 {
+			return l.conn4500, true
+		}
+		return l.conn500, false
+	}
 	v6 := sa.remoteAddr != nil && sa.remoteAddr.IP.To4() == nil
 	switch {
 	case sa.ikeOn4500 && v6:

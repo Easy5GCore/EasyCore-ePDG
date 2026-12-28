@@ -41,6 +41,9 @@ type SAInfo struct {
 	MinIntervalMS     int64     `json:"ue_liveness_min_interval_ms"`
 	AvgIntervalMS     int64     `json:"ue_liveness_avg_interval_ms"`
 	DuplicateRequests int       `json:"duplicate_requests"`
+	// LocalAddr is the ePDG's SWu address of this IKE SA (EasyCore): the address the UE connected to, used for
+	// the IKE replies, the ePDG's own requests and the ESP SAs.
+	LocalAddr string `json:"local_addr,omitempty"`
 }
 
 // saCapture is the mutable form of SAInfo, under its own lock so that reading it never waits for the SA's lock.
@@ -179,7 +182,11 @@ func (s *Server) SAInfo(spiI uint64) (SAInfo, bool) {
 	if sa == nil {
 		return SAInfo{}, false
 	}
-	return sa.cap.snapshot(), true
+	info := sa.cap.snapshot()
+	if sa.localIP != nil { // set before the SA is stored and never changed
+		info.LocalAddr = sa.localIP.String()
+	}
+	return info, true
 }
 
 // logCapabilities writes the one capability line of an IKE SA.

@@ -10,8 +10,6 @@ import (
 	"net"
 	"time"
 
-	"vectorcore-epdg/internal/xfrm"
-
 	"github.com/free5gc/ike/message"
 )
 
@@ -217,9 +215,12 @@ func (s *Server) handleIKESAInit(conn *net.UDPConn, remote *net.UDPAddr, pkt []b
 	}
 
 	// Store IKE SA before sending (avoids race if UE retransmits immediately).
-	localIP, _ := xfrm.LocalIPFor(remote.IP)
+	// the address of the socket the UE reached (EasyCore, multi-address SWu); the route lookup only for a
+	// wildcard socket
+	localIP := s.saLocalIP(conn, remote)
 
 	sa2 := &ikeSA{
+		lst:         s.byConn[conn],
 		spiI:        spiI,
 		spiR:        spiR,
 		remoteAddr:  remote,
