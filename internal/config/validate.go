@@ -48,6 +48,25 @@ func (c *Config) Validate() error {
 		errs = append(errs, fmt.Errorf("gtp.mtu must be between 576 and 9000"))
 	}
 
+	if c.GTP.HoldAddress != "" {
+		requireIP(&errs, c.GTP.HoldAddress, "gtp.hold_address")
+	}
+	if _, err := ParseNodes(c.EPDG.Nodes); err != nil {
+		errs = append(errs, err)
+	}
+	seen := map[string]bool{}
+	for _, a := range c.IKEv2.ListenAddrs {
+		ip := net.ParseIP(a)
+		if ip == nil {
+			errs = append(errs, fmt.Errorf("ikev2.listen_addrs: %q is not an IP address", a))
+			continue
+		}
+		if seen[ip.String()] {
+			errs = append(errs, fmt.Errorf("ikev2.listen_addrs: %s is listed twice", a))
+		}
+		seen[ip.String()] = true
+	}
+
 	require(&errs, c.APN.Default, "apn.default")
 
 	if c.Shutdown.TimeoutSeconds <= 0 {

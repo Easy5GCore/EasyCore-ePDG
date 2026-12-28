@@ -65,6 +65,8 @@ type Server struct {
 	httpSrv   *http.Server
 	legacy    *http.Server // transitional: the service-address listener for local callers (legacy.go)
 	startedAt time.Time
+	identity  *config.Identity
+	stateID   uint32
 }
 
 // NewServer constructs an API server. It does not start listening until Start is called.
@@ -76,6 +78,12 @@ func NewServer(cfg config.APIConfig, sessions sessionStore, gtpuMgr gtpuStore, b
 		build:    build,
 		log:      log,
 	}
+}
+
+// SetIdentity records the node identity the ePDG resolved at start and its SWm Origin-State-Id (EasyCore), shown
+// by GET /status.
+func (s *Server) SetIdentity(id config.Identity, originStateID uint32) {
+	s.identity, s.stateID = &id, originStateID
 }
 
 // SetIKE connects the IKE server; without it the IKE measurement data is absent and release answers 503.
@@ -193,6 +201,8 @@ func (s *Server) registerHealth(api huma.API) {
 			BuildDate:     s.build.BuildDate,
 			UptimeSeconds: int64(time.Since(s.startedAt).Seconds()),
 			ActiveClients: active,
+			Identity:      s.identity,
+			OriginStateID: s.stateID,
 		}
 		return &struct{ Body StatusResponse }{resp}, nil
 	})

@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"vectorcore-epdg/internal/config"
 	"vectorcore-epdg/internal/ikev2"
 )
 
@@ -93,5 +94,30 @@ func TestReleaseEndpoint(t *testing.T) {
 	}
 	if rec := do("000000000000000", `{}`); rec.Code != 404 {
 		t.Fatalf("unknown imsi: %d", rec.Code)
+	}
+}
+
+// GET /status shows the node identity and the SWm Origin-State-Id once set, and nothing new before.
+func TestStatusIdentity(t *testing.T) {
+	srv := newTestServer(t)
+	get := func() string {
+		rec := httptest.NewRecorder()
+		srv.newMux().ServeHTTP(rec, httptest.NewRequest(http.MethodGet, "/api/v1/status", nil))
+		if rec.Code != 200 {
+			t.Fatalf("status %d", rec.Code)
+		}
+		return rec.Body.String()
+	}
+	if b := get(); strings.Contains(b, "identity") || strings.Contains(b, "swm_origin_state_id") {
+		t.Fatalf("identity before SetIdentity: %s", b)
+	}
+	srv.SetIdentity(config.Identity{Node: "a", NodeAddress: "192.0.2.11", OriginHost: "epdg-a.epc.example",
+		LocalGTPC: "192.0.2.11", LocalGTPU: "192.0.2.11", HoldGTPC: "192.0.2.10", IKEListen: []string{"192.0.2.10"}}, 1767225600)
+	b := get()
+	for _, want := range []string{`"node":"a"`, `"swm_origin_host":"epdg-a.epc.example"`, `"s2b_local_gtpc":"192.0.2.11"`,
+		`"gtpc_hold_address":"192.0.2.10"`, `"ike_listen_addresses":["192.0.2.10"]`, `"swm_origin_state_id":1767225600`} {
+		if !strings.Contains(b, want) {
+			t.Fatalf("missing %s in %s", want, b)
+		}
 	}
 }

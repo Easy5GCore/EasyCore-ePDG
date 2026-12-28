@@ -75,6 +75,19 @@ func main() {
 		"build_date", buildDate,
 	)
 
+	// The node of a pair this ePDG runs on (epdg.nodes), and the per-node SWm and S2b identity that follows; before
+	// anything reads the configuration.
+	local, err := config.LocalAddrs()
+	if err != nil {
+		log.Warn("node identity: cannot list this host's addresses", "error", err)
+	}
+	identity := cfg.ResolveNode(local)
+	if cfg.EPDG.Nodes != "" || identity.Note != "" {
+		log.Info("node identity", "node", identity.Node, "node_address", identity.NodeAddress, "note", identity.Note,
+			"swm_origin_host", identity.OriginHost, "s2b_local_gtpc", identity.LocalGTPC, "s2b_local_gtpu", identity.LocalGTPU,
+			"gtpc_hold", identity.HoldGTPC, "gtpu_hold", identity.HoldGTPU)
+	}
+
 	caps := cpucaps.Detect()
 	kernelAESNI, err := cpucaps.KernelXFRMUsesAESNI()
 	if err != nil {
@@ -126,8 +139,22 @@ func main() {
 	s2bClient.SetUpdateBearerHandler(func(ctx context.Context, event s2b.UpdateBearerEvent) s2b.UpdateBearerResult {
 		return handlePGWUpdateBearer(ctx, manager, gtpuManager, log.Logger, event)
 	})
+	s2bUp := true
 	if err := s2bClient.Start(ctx); err != nil {
+		s2bUp = false
 		log.Warn("S2b GTPv2-C client not ready", "error", err)
+	}
+	// The held service-address ports only once the real ones are up, so a listener check on them still means
+	// S2b is up (EasyCore, gtp.hold_address).
+	if identity.HoldGTPC != "" && s2bUp {
+		if err := holdUDP(ctx, identity.HoldGTPC, 2123, "GTP-C", log.Logger); err != nil {
+			log.Warn("GTP-C hold address not bound", "address", identity.HoldGTPC, "error", err)
+		}
+	}
+	if identity.HoldGTPU != "" {
+		if err := holdUDP(ctx, identity.HoldGTPU, cfg.GTP.LocalPort, "GTP-U", log.Logger); err != nil {
+			log.Warn("GTP-U hold address not bound", "address", identity.HoldGTPU, "error", err)
+		}
 	}
 
 	swmClient := swm.NewClient(*cfg, log.Logger)
@@ -157,6 +184,7 @@ func main() {
 	ikeSrv := ikev2.NewServer(&ikev2.Config{
 		ListenAddr:   cfg.IKEv2.ListenAddr,
 		ListenAddrV6: cfg.IKEv2.ListenAddrV6,
+		ListenAddrs:  cfg.IKEv2.ListenAddrs,
 	}, log.Logger)
 	if err := ikeSrv.SetFullConfig(cfg); err != nil {
 		log.Error("IKEv2: cert configuration error", "error", err)
@@ -171,6 +199,7 @@ func main() {
 		log.Error("IKEv2 server failed to start", "error", err)
 		os.Exit(1)
 	}
+	identity.IKEListen = ikeSrv.ListenAddrs()
 
 	// PGW restart detection: Echo each PGW with sessions and release the PDN
 	// connections of one whose Restart Counter changed (TS 23.007 §17B.1A.1,
@@ -210,6 +239,7 @@ func main() {
 			BuildDate: buildDate,
 		}, log.Logger)
 		apiSrv.SetIKE(ikeSrv)
+		apiSrv.SetIdentity(identity, swm.OriginStateID())
 		if err := apiSrv.Start(ctx); err != nil {
 			log.Error("admin API failed to start", "error", err)
 			os.Exit(1)
@@ -218,7 +248,7 @@ func main() {
 	}
 
 	log.Info("VectorCore ePDG ready",
-		"ikev2_listen", cfg.IKEv2.ListenAddr,
+		"ikev2_listen", identity.IKEListen,
 		"swm_peer", fmt.Sprintf("%s:%d", cfg.SWM.PeerAddr, cfg.SWM.PeerPort),
 		"s2b_pgw", cfg.GTP.PGWGTPC,
 	)

@@ -3,6 +3,7 @@ package api
 import (
 	"time"
 
+	"vectorcore-epdg/internal/config"
 	"vectorcore-epdg/internal/ikev2"
 )
 
@@ -94,6 +95,12 @@ type StatusResponse struct {
 	BuildDate     string `json:"build_date"`
 	UptimeSeconds int64  `json:"uptime_seconds"`
 	ActiveClients int    `json:"active_clients"`
+	// Identity is the node identity resolved at start (EasyCore): the node of a pair, the SWm Origin-Host and the
+	// S2b and SWu addresses in use.
+	Identity *config.Identity `json:"identity,omitempty"`
+	// OriginStateID is the SWm Origin-State-Id of this process (RFC 6733 8.16): it changes only when the process
+	// restarts.
+	OriginStateID uint32 `json:"swm_origin_state_id,omitempty"`
 }
 
 // StatsResponse is the /stats response shape.

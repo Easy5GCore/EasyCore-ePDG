@@ -60,6 +60,10 @@ type IKEv2Config struct {
 	// Empty (default) disables IPv6 — only ListenAddr (IPv4) is bound. Set to
 	// "::" or a specific IPv6 address to enable dual-stack listening.
 	ListenAddrV6 string
+	// ListenAddrs (EasyCore, multi-address SWu): when set, replaces ListenAddr with one 500/4500 socket pair per
+	// address, each bound with IP_FREEBIND; an IKE SA answers and installs its ESP SAs from the address the UE
+	// reached. Space separated in the file. Empty (the default): ListenAddr alone, as before.
+	ListenAddrs []string
 	// ListenIfname optionally restricts listening to a named interface.
 	ListenIfname string
 	// CertFile is the path to the ePDG X.509 certificate (PEM).
@@ -97,6 +101,10 @@ type EPDGConfig struct {
 	MCC       string
 	MNC       string
 	MNCLength int
+	// Nodes (EasyCore, HA pair): the pair's nodes and each one's own address, "a=192.0.2.11 b=192.0.2.12". The
+	// file is the same on both nodes (it is synced); the ePDG finds its own entry as the address that is on this
+	// host. Used by swm.origin_host_per_node and gtp.s2b_from_node; empty (the default): no node identity.
+	Nodes string
 }
 
 type LoggingConfig struct {
@@ -117,6 +125,10 @@ type SWMConfig struct {
 	DestinationRealm        string
 	WatchdogIntervalSeconds int
 	WatchdogTimeoutSeconds  int
+	// OriginHostPerNode (EasyCore, HA pair): with a node found in epdg.nodes, the Origin-Host gets the node's
+	// letter after its first label (epdg.epc... becomes epdg-a.epc...), so each node of a pair is its own
+	// Diameter peer. Default false: OriginHost as written.
+	OriginHostPerNode bool
 }
 
 type GTPConfig struct {
@@ -149,6 +161,15 @@ type GTPConfig struct {
 	// TEID of a live session (TS 29.281 §7.3.1: the PGW has no context for it)
 	// releases that PDN connection like a PGW restart does. Default true.
 	ReleaseOnErrorIndication bool
+	// S2BFromNode (EasyCore, HA pair): with a node found in epdg.nodes, S2b GTP-C and GTP-U (local_gtpc and
+	// local_gtpu) use that node's own address instead of the configured ones, so each node is its own GTP peer
+	// of the PGW. Default false.
+	S2BFromNode bool
+	// HoldAddress (EasyCore, HA pair): binds UDP 2123 and 2152 on this address as well and discards what
+	// arrives there, when S2b itself runs on another address. It keeps the HA controller's listener checks on the
+	// service address true while S2b runs on the node address, and anything a PGW still sends to the old address
+	// gets no answer (its path fails and the PGW cleans up). Opened only once S2b and GTP-U are up. Empty: off.
+	HoldAddress string
 }
 
 type BPFConfig struct {
@@ -250,6 +271,8 @@ func setValue(cfg *Config, section, key, value string) error {
 			cfg.EPDG.MNC = value
 		case "mnc_length":
 			return setInt(value, &cfg.EPDG.MNCLength, section, key)
+		case "nodes":
+			cfg.EPDG.Nodes = value
 		}
 	case "ikev2":
 		switch key {
@@ -257,6 +280,8 @@ func setValue(cfg *Config, section, key, value string) error {
 			cfg.IKEv2.ListenAddr = value
 		case "listen_addr_v6":
 			cfg.IKEv2.ListenAddrV6 = value
+		case "listen_addrs":
+			cfg.IKEv2.ListenAddrs = strings.Fields(value)
 		case "listen_ifname":
 			cfg.IKEv2.ListenIfname = value
 		case "cert_file":
@@ -311,6 +336,8 @@ func setValue(cfg *Config, section, key, value string) error {
 			return setInt(value, &cfg.SWM.WatchdogIntervalSeconds, section, key)
 		case "watchdog_timeout_seconds":
 			return setInt(value, &cfg.SWM.WatchdogTimeoutSeconds, section, key)
+		case "origin_host_per_node":
+			return setBool(value, &cfg.SWM.OriginHostPerNode, section, key)
 		}
 	case "gtp":
 		switch key {
@@ -338,6 +365,10 @@ func setValue(cfg *Config, section, key, value string) error {
 			cfg.GTP.RestartCounterFile = value
 		case "release_on_error_indication":
 			return setBool(value, &cfg.GTP.ReleaseOnErrorIndication, section, key)
+		case "s2b_from_node":
+			return setBool(value, &cfg.GTP.S2BFromNode, section, key)
+		case "hold_address":
+			cfg.GTP.HoldAddress = value
 		}
 	case "apn":
 		switch key {
