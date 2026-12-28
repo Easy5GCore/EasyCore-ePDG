@@ -658,3 +658,21 @@ func resolveXFRMIPs(local, remote net.IP) (net.IP, net.IP, error) {
 	}
 	return nil, nil, fmt.Errorf("xfrm: mismatched or unsupported address families (local=%v remote=%v)", local, remote)
 }
+
+// SPICounters returns the byte counter of every kernel ESP state tagged with our Ifid, keyed by SPI (both
+// directions: the inbound SPI is ours, the outbound SPI the UE's). The ESP media sampler of the per-address
+// release (EasyCore active-active) reads it.
+func SPICounters() (map[uint32]uint64, error) {
+	states, err := netlink.XfrmStateList(netlink.FAMILY_ALL)
+	if err != nil {
+		return nil, fmt.Errorf("xfrm: list states: %w", err)
+	}
+	out := make(map[uint32]uint64, len(states))
+	for _, st := range states {
+		if st.Proto != netlink.XFRM_PROTO_ESP || st.Ifid != int(IfID) {
+			continue
+		}
+		out[uint32(st.Spi)] = st.Statistics.Bytes
+	}
+	return out, nil
+}

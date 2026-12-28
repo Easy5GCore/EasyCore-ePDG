@@ -101,6 +101,61 @@ type StatusResponse struct {
 	// OriginStateID is the SWm Origin-State-Id of this process (RFC 6733 8.16): it changes only when the process
 	// restarts.
 	OriginStateID uint32 `json:"swm_origin_state_id,omitempty"`
+	// SWuAddresses is the accept state of every IKE listen address (EasyCore active-active), for the HA controller.
+	SWuAddresses []SWuAddressStatus `json:"swu_addresses,omitempty"`
+}
+
+// SWuAddressStatus is one listen address in GET /status.
+type SWuAddressStatus struct {
+	Address   string `json:"address"`
+	Accepting bool   `json:"accepting"`
+}
+
+// SWuAddressEntry is one listen address in GET /swu-addresses.
+type SWuAddressEntry struct {
+	Address     string   `json:"address"`
+	Local       bool     `json:"local" doc:"the address is on a host interface now"`
+	Accepting   bool     `json:"accepting" doc:"IKE_SA_INIT on this address is answered (false: dropped silently)"`
+	IKESAs      int      `json:"ike_sas"`
+	Sessions    int      `json:"sessions"`
+	Calls       int      `json:"calls" doc:"IKE SAs whose session has a bearer with QCI 1 or 2"`
+	ActiveMedia int      `json:"active_media" doc:"IKE SAs with ESP traffic above rtp_bps in the last quiet_sec seconds"`
+	Linked      []string `json:"linked_addresses" doc:"other addresses with an IKE SA of the same IMSI"`
+	InitDropped uint64   `json:"init_dropped" doc:"IKE_SA_INIT dropped while not accepting (since start)"`
+}
+
+// SWuAddressesResponse is the GET /swu-addresses response.
+type SWuAddressesResponse struct {
+	Addresses []SWuAddressEntry `json:"addresses"`
+}
+
+// SWuAcceptRequest is the body of POST /swu-addresses/{addr}/accept.
+type SWuAcceptRequest struct {
+	Accept bool `json:"accept" doc:"false: IKE_SA_INIT on the address is dropped without a response; existing IKE SAs are untouched. Not persisted."`
+}
+
+// SWuAcceptResponse is its response.
+type SWuAcceptResponse struct {
+	Address   string `json:"address"`
+	Accepting bool   `json:"accepting"`
+}
+
+// SWuReleaseRequest is the body of POST /swu-addresses/{addr}/release.
+type SWuReleaseRequest struct {
+	Cause      string `json:"cause,omitempty" enum:"reactivation,none" default:"reactivation" doc:"as POST /clients/{imsi}/release"`
+	SkipCalls  *bool  `json:"skip_calls,omitempty" default:"true" doc:"leave alone the IKE SAs with a call (QCI 1 or 2 bearer) or active media"`
+	QuietSec   int    `json:"quiet_sec,omitempty" default:"30" minimum:"1" maximum:"120" doc:"window of the active-media check"`
+	RTPBps     uint64 `json:"rtp_bps,omitempty" default:"8000" doc:"ESP bit rate above which an SA has active media"`
+	Parallel   int    `json:"parallel,omitempty" default:"32" minimum:"1" maximum:"1024" doc:"IKE SAs released at once"`
+	DeadlineMS int    `json:"deadline_ms,omitempty" default:"2500" minimum:"1" maximum:"60000" doc:"overall bound; releases still running at the deadline are reported as failed and finish in the background"`
+}
+
+// SWuReleaseResponse is the response of POST /swu-addresses/{addr}/release.
+type SWuReleaseResponse struct {
+	Released     int      `json:"released"`
+	SkippedCalls []string `json:"skipped_calls"`
+	Failed       []string `json:"failed"`
+	DurationMS   int64    `json:"duration_ms"`
 }
 
 // StatsResponse is the /stats response shape.

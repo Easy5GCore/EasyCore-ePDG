@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"strconv"
+	"sync/atomic"
 	"syscall"
 
 	"golang.org/x/sys/unix"
@@ -21,6 +22,11 @@ type listener struct {
 	freebind bool
 	conn500  *net.UDPConn
 	conn4500 *net.UDPConn
+
+	// refused: IKE_SA_INIT on this address is dropped silently (per-address accept, EasyCore active-active). Not
+	// persisted: a restart accepts everything. dropped counts the IKE_SA_INITs dropped for it.
+	refused atomic.Bool
+	dropped atomic.Uint64
 }
 
 type listenSpec struct {

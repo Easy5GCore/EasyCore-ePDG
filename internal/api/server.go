@@ -52,6 +52,10 @@ type ikeBackend interface {
 	SAInfo(spiI uint64) (ikev2.SAInfo, bool)
 	UnknownSPI() ([]ikev2.UnknownSPIEntry, uint64)
 	ReleaseByIMSI(imsi string, reactivation bool, maxWait time.Duration) []ikev2.ReleaseResult
+	// per-SWu-address operations (EasyCore active-active)
+	SWuAddresses(quiet time.Duration, rtpBps uint64) []ikev2.SWuAddress
+	SetAccepting(addr string, accept bool) bool
+	ReleaseAddress(addr string, o ikev2.AddrReleaseOpts) (ikev2.AddrReleaseResult, bool)
 }
 
 // Server hosts the administrative API's HTTP listener.
@@ -164,6 +168,7 @@ func (s *Server) newMux() *http.ServeMux {
 	s.registerSessions(humaAPI)
 	s.registerStats(humaAPI)
 	s.registerIKE(humaAPI)
+	s.registerSWuAddresses(humaAPI)
 	mux.HandleFunc("GET /metrics", s.handleMetrics)
 	return mux
 }
@@ -203,6 +208,11 @@ func (s *Server) registerHealth(api huma.API) {
 			ActiveClients: active,
 			Identity:      s.identity,
 			OriginStateID: s.stateID,
+		}
+		if s.ike != nil {
+			for _, a := range s.ike.SWuAddresses(30*time.Second, 8000) {
+				resp.SWuAddresses = append(resp.SWuAddresses, SWuAddressStatus{Address: a.Address, Accepting: a.Accepting})
+			}
 		}
 		return &struct{ Body StatusResponse }{resp}, nil
 	})

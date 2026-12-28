@@ -44,8 +44,8 @@ management API of the previous release keeps working during an upgrade (see
 - Base path for all data endpoints: **`/api/v1`**
 - All responses are JSON. There is no `$schema` field and no `Link` header
   (Huma builds them from the request's `Host`, so they are switched off).
-- All endpoints are `GET` except `POST /clients/{imsi}/release`, the only call
-  that changes state. There is nothing to authenticate.
+- All endpoints are `GET` except `POST /clients/{imsi}/release` and the two
+  `POST /swu-addresses/{addr}/...` calls, the only ones that change state. There is nothing to authenticate.
 - No CORS headers are sent (`Access-Control-Allow-Origin` is absent on every
   response, including `OPTIONS`) — a browser will refuse to let cross-origin
   JavaScript read the response. The embedded `/docs` UI works because it's
@@ -86,6 +86,9 @@ management API of the previous release keeps working during an upgrade (see
 | GET | `/api/v1/stats/bpf` | Raw BPF dataplane counters (XDP downlink, TC uplink, map occupancy) |
 | GET | `/api/v1/stats/gtpu` | GTP-U packet counters derived from the BPF counters above |
 | GET | `/api/v1/stats/ipsec` | ESP packet/byte counters from the kernel XFRM states |
+| GET | `/api/v1/swu-addresses` | Per SWu (IKE listen) address: tunnels, sessions, calls, active media, linked addresses |
+| POST | `/api/v1/swu-addresses/{addr}/accept` | Stop or resume answering IKE_SA_INIT on one SWu address |
+| POST | `/api/v1/swu-addresses/{addr}/release` | Release the tunnels of one SWu address |
 
 `{imsi}` lookups match the first session for that IMSI regardless of APN.
 If a subscriber has no active session, these return `404`.
@@ -124,9 +127,12 @@ curl -s http://localhost:8080/api/v1/status
     "gtpu_hold_address": "192.0.2.10",
     "ike_listen_addresses": ["192.0.2.10"]
   },
-  "swm_origin_state_id": 1767225600
+  "swm_origin_state_id": 1767225600,
+  "swu_addresses": [{"address": "192.0.2.10", "accepting": true}]
 }
 ```
+
+`swu_addresses` lists every IKE listen address with its accept state (see `POST /swu-addresses/{addr}/accept`).
 
 `identity` (EasyCore) is what the ePDG resolved at start: `node` and `node_address` are its entry in `epdg.nodes`
 (absent when there is none, or none on this host; `note` then says why a per-node setting was not applied),
@@ -538,3 +544,68 @@ suppressed count.
   ]
 }
 ```
+
+## Per-SWu-address operations (active-active)
+
+With the ePDG pair in dual-active mode each node serves several SWu service addresses ("buckets"), and the HA
+controller moves one address from a node to the other. These calls give it what it needs. `{addr}` is one of the
+configured IKE listen addresses (`ike_listen_addresses`); any other address answers `404`.
+
+### GET /swu-addresses
+
+```bash
+curl -s 'http://127.0.0.1:8080/api/v1/swu-addresses?quiet_sec=30&rtp_bps=8000'
+```
+
+```json
+{"addresses": [{"address": "192.0.2.30", "local": true, "accepting": true, "ike_sas": 12, "sessions": 12,
+  "calls": 1, "active_media": 1, "linked_addresses": ["192.0.2.40"], "init_dropped": 0}]}
+```
+
+| Field | Meaning |
+|---|---|
+| `local` | The address is on a host interface now (a wildcard listen address counts as local). |
+| `accepting` | IKE_SA_INIT on the address is answered. |
+| `ike_sas`, `sessions` | IKE SAs (not being torn down) of the address, and those that have a session. |
+| `calls` | IKE SAs whose session has a bearer with QCI 1 or 2 (the default bearer's QCI, or a dedicated bearer). |
+| `active_media` | IKE SAs with ESP traffic above `rtp_bps` (bit/s, both directions together) over the last `quiet_sec` seconds. Taken from the kernel XFRM byte counters, sampled every 5 s and at each request. An SA the daemon has seen only once counts its whole counter as the traffic of the window. |
+| `linked_addresses` | Other addresses with an IKE SA of the same IMSI: a subscriber with tunnels on two addresses ties them together. |
+| `init_dropped` | IKE_SA_INIT dropped on the address while it was not accepting, since start. |
+
+Query parameters: `quiet_sec` (1-120, default 30), `rtp_bps` (default 8000).
+
+### POST /swu-addresses/{addr}/accept
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/api/v1/swu-addresses/192.0.2.30/accept \
+  -H 'Content-Type: application/json' -d '{"accept":false}'
+```
+
+`false`: an IKE_SA_INIT arriving on that address is dropped silently, with no response (counted in `init_dropped`).
+Existing IKE SAs and the other addresses are untouched. The state is not persisted: a restart accepts everything.
+Answer: `{"address":"192.0.2.30","accepting":false}`.
+
+### POST /swu-addresses/{addr}/release
+
+```bash
+curl -s -X POST http://127.0.0.1:8080/api/v1/swu-addresses/192.0.2.30/release \
+  -H 'Content-Type: application/json' -d '{"cause":"reactivation","skip_calls":true}'
+```
+
+| Body field | Default | Meaning |
+|---|---|---|
+| `cause` | `reactivation` | As for `POST /clients/{imsi}/release`: `reactivation` adds REACTIVATION_REQUESTED_CAUSE (40961) to the IKE Delete, `none` is a plain release. |
+| `skip_calls` | `true` | Leave alone the IKE SAs with a call (QCI 1 or 2 bearer) or active media. |
+| `quiet_sec`, `rtp_bps` | `30`, `8000` | The active-media check, as above. |
+| `parallel` | `32` | At most this many IKE SAs are released at once. |
+| `deadline_ms` | `2500` | Overall bound. Releases still running at the deadline are reported in `failed` and finish in the background. |
+
+Every IKE SA on the address (not skipped) goes through the same release as `POST /clients/{imsi}/release`: the IKE
+INFORMATIONAL Delete to the UE, S2b Delete Session, SWm Session-Termination-Request and the local state.
+
+```json
+{"released": 11, "skipped_calls": ["001010000000001"], "failed": [], "duration_ms": 412}
+```
+
+`skipped_calls` holds the IMSI of every SA left alone (`spi:<hex>` for an SA without one); `failed` holds
+`"<imsi>: <reason>"` strings.

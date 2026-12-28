@@ -21,6 +21,7 @@ import (
 	"vectorcore-epdg/internal/s2b"
 	"vectorcore-epdg/internal/session"
 	"vectorcore-epdg/internal/swm"
+	"vectorcore-epdg/internal/xfrm"
 
 	"github.com/free5gc/ike/message"
 	"golang.org/x/sys/unix"
@@ -63,6 +64,12 @@ type Server struct {
 	// packet arrived on, so an IKE SA keeps the address the UE connected to.
 	listeners []*listener
 	byConn    map[*net.UDPConn]*listener
+
+	// Per-SWu-address operations (swu_addr.go). All optional: nil takes the production source.
+	media     *mediaTracker                                                           // ESP byte counters over time (active media)
+	qciFn     func(sessionID string) bool                                             // true: the session has a bearer of QCI 1 or 2
+	localFn   func(ip net.IP) bool                                                    // true: ip is on a host interface now
+	releaseFn func(sa *ikeSA, reactivation bool, maxWait time.Duration) ReleaseResult // the per-SA release (default releaseOne)
 
 	// Dependencies injected via Set* after construction.
 	swm      *swm.Client
@@ -284,6 +291,8 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 		go s.readLoop(l.conn4500, true)
 	}
 
+	s.media = newMediaTracker(xfrm.SPICounters)
+	go s.media.run(ctx)
 	go s.reaperLoop()
 	go s.halfOpenReaperLoop()
 	return nil

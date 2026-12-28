@@ -20,6 +20,13 @@ func (s *Server) handleIKESAInit(conn *net.UDPConn, remote *net.UDPAddr, pkt []b
 		return
 	}
 
+	// The address is out of service (per-address accept=false): drop silently, no response at all.
+	if l := s.byConn[conn]; l != nil && l.refused.Load() {
+		l.dropped.Add(1)
+		s.log.Debug("IKE_SA_INIT dropped: address not accepting", "address", l.addr.String(), "remote", remote)
+		return
+	}
+
 	// A retransmitted IKE_SA_INIT for an SPI we've already answered doesn't
 	// need to redo any work: resend the cached response instead of repeating
 	// DH/key derivation. Requiring the source to match the original sender
