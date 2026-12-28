@@ -1,0 +1,77 @@
+### /etc/systemd/network/05-epdg-ha0.netdev
+# The ePDG pair link (deploy/pair.sh): heartbeats and file sync only.
+[NetDev]
+Name=ha0
+Kind=wireguard
+Description=ePDG HA pair link (encrypted)
+
+[WireGuard]
+PrivateKeyFile=/etc/systemd/network/epdg-ha0.key
+ListenPort=51820
+
+[WireGuardPeer]
+PublicKey=AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=
+Endpoint=192.0.2.12:51820
+AllowedIPs=203.0.113.2/32
+PersistentKeepalive=10
+### /etc/systemd/network/05-epdg-ha0.network
+# The ePDG pair link (deploy/pair.sh): never announced into OSPF.
+[Match]
+Name=ha0
+
+[Link]
+RequiredForOnline=no
+
+[Network]
+Description=ePDG HA pair link: heartbeats and file sync only; never announced
+DHCP=no
+LinkLocalAddressing=no
+IPv6AcceptRA=no
+Address=203.0.113.1/32
+
+[Route]
+Destination=203.0.113.2/32
+### /etc/epdg/ha/epdg.yaml
+# The ePDG pair (EasyCore-HA). The same on both nodes. The stack is EasyCore-ePDG deploy/ in /opt/epdg.
+floating:
+  link: svc0
+  network_file: 10-svc0.network
+  addresses: [203.0.113.10/32, 203.0.113.11/32]
+routes:
+  - {to: 198.51.100.128/25, via: 192.0.2.1, dev: ens19, src: 203.0.113.10}
+ospf_interface: svc0
+frr_conf: /etc/frr/frr.conf
+units:
+  - name: epdg-aaa.service
+    listen: ["tcp 203.0.113.11:3868"]
+  - name: epdg-main.service
+    listen:
+      - "udp 203.0.113.10:500"
+      - "udp 203.0.113.10:4500"
+      - "udp 203.0.113.10:2123"
+      - "udp 203.0.113.10:2152"
+      - "tcp 127.0.0.1:8080"
+    xdp: [ens19]
+    tcx: [vc-xfrm0]
+slice: epdgha.slice
+status_url: http://127.0.0.1:8080/api/v1/status
+cleanup:
+  xfrm_interface: vc-xfrm0
+  flush_xfrm: true
+  route_protocol: 100
+# The GTPv2-C Restart Counter. S2b on the service address (S2B_SOURCE=service): one GTP peer for the PGW, so a
+# promotion sets this node's counter above both nodes' (max + 32). S2b on the node addresses (S2B_SOURCE=node):
+# each node is its own peer and keeps its own counter (empty: the controller leaves it alone).
+restart_counter: /var/lib/epdg/state/restart-counter
+sync:
+  paths: [/etc/default/easycore-epdg, /opt/epdg/compose.yml, /opt/epdg/compose.ha.yml]
+  trees: [/opt/epdg/epdg, /opt/epdg/aaa, /opt/epdg/certs]
+wait: 60s
+### /etc/default/easycore-epdg
+# /etc/default/easycore-epdg: read by EasyCore-HA's epdg-aaa.service and epdg-main.service, and copied to
+# the standby by the file sync (list it under sync.paths). Written by deploy/install.sh --ha.
+EPDG_PROJECT=epdg
+EPDG_COMPOSE=/opt/epdg/compose.yml
+EPDG_COMPOSE_HA=/opt/epdg/compose.ha.yml
+### /opt/epdg/compose.ha.yml
+# compose.ha.yml of the controller dist

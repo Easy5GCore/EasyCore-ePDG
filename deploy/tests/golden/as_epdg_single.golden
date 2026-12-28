@@ -1,0 +1,103 @@
+### /opt/epdg/epdg/epdg.yaml
+# The EasyCore ePDG. Written by deploy/install.sh from deploy/epdg.yaml.in and the site file; re-run install.sh
+# to change it (a hand edit is kept, and the new version goes next to it as epdg.yaml.new).
+# Settings that matter to the IMS:
+#   apn.default ims                      the APN when the UE names none in IDr (the UE normally sends "ims")
+#   pco.include_apco, request_pcscf_v4   the P-CSCF comes from the PGW's APCO
+#   gtp.pgw_gtpc, pgw_discovery          a static PGW-C: the core's SMF
+#   swm.*                                SWm to the AAA, which does SWx to the HSS and takes S6b from the PGW
+epdg:
+  name: epdg.epc.mnc001.mcc001.pub.3gppnetwork.org
+  realm: epc.mnc001.mcc001.3gppnetwork.org
+  mcc: "001"
+  mnc: "01"
+  mnc_length: 2
+  # HA pair: both nodes' own addresses (the node loopbacks). This file is the same on both nodes; each ePDG finds
+  # its entry by the address on its host. Used by swm.origin_host_per_node and gtp.s2b_from_node (site file
+  # SWM_IDENTITY and S2B_SOURCE). Empty on a single node.
+  nodes: ""
+
+logging:
+  level: info
+  console: true
+  file: ""
+
+# The admin API (sessions, clients, stats, /metrics, release) is for this node only: it answers on the loopback
+# address, never on the SWu service address the phones reach over Wi-Fi. The HA controller and the kit's management
+# API (EasyManager reaches it through that) read it there.
+api:
+  enabled: true
+  listen_address: 127.0.0.1
+  listen_port: 8080
+  # TRANSITIONAL, removed in a later release: a controller or management API of the release before this one reads
+  # the admin API on the service address. This second listener answers there only connections that come from an
+  # address of this host (an old controller's health check, an old management API); phones and other hosts get
+  # nothing. Empty switches it off.
+  legacy_listen_address: 203.0.113.10
+  metrics_imsi_label: false
+
+ikev2:
+  listen_addr: 203.0.113.10
+  cert_file: /etc/vectorcore/epdg/certs/epdg.crt
+  key_file:  /etc/vectorcore/epdg/certs/epdg.key
+  ca_file:   /etc/vectorcore/epdg/certs/ca.crt
+  dpd_enabled: true
+  dpd_delay: 30
+  dpd_timeout: 120
+
+swm:
+  local_addr: 203.0.113.10
+  peer_addr: 203.0.113.11
+  peer_port: 3868
+  proto: tcp
+  origin_host: epdg.epc.mnc001.mcc001.3gppnetwork.org
+  origin_realm: epc.mnc001.mcc001.3gppnetwork.org
+  # destination_host is deliberately unset: vectorcore-aaa (deploy/aaa) answers an SWm STR that carries
+  # Destination-Host with 5001 (AVP unsupported) and its handler crashes, so the ePDG waits 3 s for
+  # an STA that never comes. With a direct AAA peer, realm routing is enough.
+  destination_realm: epc.mnc001.mcc001.3gppnetwork.org
+  watchdog_interval_seconds: 30
+  watchdog_timeout_seconds: 10
+  # HA pair, SWM_IDENTITY=node: each node is its own SWm peer, Origin-Host epdg-<node>.epc...
+  origin_host_per_node: false
+
+gtp:
+  restart_counter_file: /var/lib/epdg/state/restart-counter
+  local_gtpc: 203.0.113.10
+  local_gtpu: 203.0.113.10
+  # HA pair, S2B_SOURCE=node: S2b GTP-C and GTP-U on this node's own address (epdg.nodes) instead of local_gtpc and
+  # local_gtpu, so each node is its own GTP peer of the PGW; UDP 2123/2152 on the service address are then held
+  # (bound, whatever arrives is discarded) for the HA controller's listener checks.
+  s2b_from_node: false
+  hold_address: ""
+  local_port: 2152
+  pgw_gtpc: 198.51.100.37
+  mtu: 1400
+  validate_outer_peer: true
+  strict_peer_check: true
+  echo_interval_seconds: 60
+
+pgw_discovery:
+  dns_enabled: false
+  allow_s5s8_fallback: false
+
+bpf:
+  xdp_attach_mode: native
+  xdp_interface: ens19
+  map_max_entries: 1024
+
+apn:
+  default: ims
+
+pco:
+  enabled: true
+  request_dns_v4: true
+  request_dns_v6: false
+  request_pcscf_v4: true
+  request_pcscf_v6: false
+  include_apco: true
+  strict_decode: false
+
+shutdown:
+  timeout_seconds: 5
+  release_sessions: true
