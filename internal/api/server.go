@@ -63,6 +63,7 @@ type Server struct {
 	build     BuildInfo
 	log       *slog.Logger
 	httpSrv   *http.Server
+	legacy    *http.Server // transitional: the service-address listener for local callers (legacy.go)
 	startedAt time.Time
 }
 
@@ -115,6 +116,21 @@ func (s *Server) Start(ctx context.Context) error {
 	if err != nil {
 		return fmt.Errorf("admin API: listen %s: %w", addr, err)
 	}
+	if la := s.cfg.LegacyListenAddress; la != "" && la != s.cfg.ListenAddress {
+		laddr := net.JoinHostPort(la, fmt.Sprint(s.cfg.ListenPort))
+		lln, lerr := net.Listen("tcp", laddr)
+		if lerr != nil {
+			_ = ln.Close()
+			return fmt.Errorf("admin API: legacy listen %s: %w", laddr, lerr)
+		}
+		s.legacy = &http.Server{Handler: mux}
+		go func() {
+			if err := s.legacy.Serve(newLocalOnlyListener(lln, nil)); err != nil && err != http.ErrServerClosed {
+				s.log.Error("admin API legacy listener stopped unexpectedly", "error", err)
+			}
+		}()
+		s.log.Info("admin API legacy listener (transitional): local connections only", "addr", laddr)
+	}
 
 	go func() {
 		if err := s.httpSrv.Serve(ln); err != nil && err != http.ErrServerClosed {
@@ -151,6 +167,9 @@ func (s *Server) Stop() error {
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 	defer cancel()
+	if s.legacy != nil {
+		_ = s.legacy.Shutdown(ctx)
+	}
 	return s.httpSrv.Shutdown(ctx)
 }
 

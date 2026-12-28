@@ -32,6 +32,11 @@ type APIConfig struct {
 	Enabled       bool
 	ListenAddress string
 	ListenPort    int
+	// LegacyListenAddress: TRANSITIONAL (one release). A second listener on this address and ListenPort that serves
+	// only connections coming from an address of this host, so an HA controller or management API that still reads
+	// the admin API on the service address keeps working while the admin API has moved to ListenAddress. Phones and
+	// other hosts get nothing. Empty: off (the default).
+	LegacyListenAddress string
 	// MetricsIMSILabel adds an imsi label to the per-session and per-bearer
 	// gauges on /metrics (one time series per subscriber; off by default).
 	// After itskimffs/vectorcore-ePDG commit 381f1ee.
@@ -387,6 +392,8 @@ func setValue(cfg *Config, section, key, value string) error {
 			cfg.API.ListenAddress = value
 		case "listen_port":
 			return setInt(value, &cfg.API.ListenPort, section, key)
+		case "legacy_listen_address":
+			cfg.API.LegacyListenAddress = value
 		case "metrics_imsi_label":
 			return setBool(value, &cfg.API.MetricsIMSILabel, section, key)
 		}

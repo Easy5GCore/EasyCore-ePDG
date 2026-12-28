@@ -293,11 +293,16 @@ controller keeps what it read at start, so `GET /api/v1/ha` reports it as stale,
 `binary` (the installed binary was replaced) or `config` (`/etc/epdg/ha/epdg.yaml` was written after the process
 started). A stale controller is restarted by the API on a standby node within 15 seconds, never on the active one.
 
-An upgrade that changes what `pair.sh render` writes for the controller (its `status_url` or listen entries; the admin
-API moved to the loopback address in one such release) is refused on the **active** node with `409`
-(`upgrade.active_controller_config`): its running controller would judge the new daemon by the old settings. Upgrade the
-standby, make it active, then upgrade this node. That is the order EasyManager's ePDG upgrade follows, so it is never
-refused; `"force": true` (form field `force=true`) overrides the refusal.
+The admin API moved to the loopback address in one release, and an upgrade runs across mixed versions (the active node
+keeps its old daemon until Make Active; a node's controller still has the old `/etc/epdg/ha/epdg.yaml` until it is
+restarted as a standby). So that every combination stays healthy, this release is **transitional**: the daemon keeps a
+second admin API listener on the service address (`api.legacy_listen_address: EPDG_IP`) that serves only connections
+whose source is an address of this host, and closes every other connection before reading a byte (phones and other
+hosts get nothing). An old controller (status check on the service address) and an old management API keep working
+against a new daemon; a new management API follows a daemon that started before the move (it tries the configured
+address first, then the service address, and remembers the one that answered for 10 seconds). The controller's
+refreshed configuration (loopback `status_url`) takes effect the next time the node is the standby, which EasyManager's
+upgrade order guarantees for both nodes. The legacy listener and the fallback are removed in a later release.
 
 ### Offline: the release bundle
 
@@ -425,7 +430,7 @@ and syslog, runs one at a time as a job, and `GET /api/v1/jobs/{id}` has its log
 | `POST /api/v1/releases`, `GET /api/v1/releases`, `DELETE /api/v1/releases/{version}` | The release bundle store (see "Offline: the release bundle"): a verified upload, the list, delete |
 | `POST /api/v1/ha/restart-controller` | A job: `systemctl restart easycore-ha.service` so it runs the binary an upgrade installed. Refused on the active node; the API also does it by itself on a standby whose controller is stale (`controller.stale` and `controller.stale_reason`, `binary` or `config`, in `GET /ha`) |
 | `POST /api/v1/upgrade {release}` | The same upgrade from a staged release bundle: no git fetch from the internet, no image build, no Go build |
-| `POST /api/v1/upgrade` (`force`) | `ref` + `expected_commit` fetched from github.com/Easy5GCore/EasyCore-ePDG, or an uploaded git bundle with its sha256; then the documented upgrade (`install.sh`, `pair.sh controller`, `pair.sh render`) as a job. A pair is upgraded active first, then Make Active, then the other node, which EasyManager orchestrates |
+| `POST /api/v1/upgrade` | `ref` + `expected_commit` fetched from github.com/Easy5GCore/EasyCore-ePDG, or an uploaded git bundle with its sha256; then the documented upgrade (`install.sh`, `pair.sh controller`, `pair.sh render`) as a job. A pair is upgraded active first, then Make Active, then the other node, which EasyManager orchestrates |
 | `GET /api/v1/certs`, `POST /certs/regenerate` | The ePDG and AAA certificates and their expiry; new ones through `gen-certs.sh` |
 | `GET`, `PUT`, `POST /api/v1/owner...` | The owner record, rotate the token, release. `GET /owner/nodes` lists both nodes with their API certificate fingerprints; the peer's is read by a TLS handshake with its management address (`fingerprint_source: probe`; EasyManager compares it with the pin it holds) |
 

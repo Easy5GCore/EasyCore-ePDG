@@ -24,6 +24,11 @@ api:
   enabled: true
   listen_address: 127.0.0.1
   listen_port: 8080
+  # TRANSITIONAL, removed in a later release: a controller or management API of the release before this one reads
+  # the admin API on the service address. This second listener answers there only connections that come from an
+  # address of this host (an old controller's health check, an old management API); phones and other hosts get
+  # nothing. Empty switches it off.
+  legacy_listen_address: 203.0.113.10
   metrics_imsi_label: false
 
 ikev2:

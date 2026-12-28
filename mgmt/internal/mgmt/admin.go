@@ -22,7 +22,8 @@ var adminPath = regexp.MustCompile(`^(health|status|clients|sessions|stats|stats
 
 var releasePath = regexp.MustCompile(`^[0-9]{5,15}$`)
 
-func (s *Server) adminBase() (string, error) {
+// adminBase is the base URL the admin API answers on. cfg.AdminBase (tests) wins; otherwise adminResolve.
+func (s *Server) adminBase(ctx context.Context) (string, error) {
 	if s.cfg.AdminBase != "" {
 		return s.cfg.AdminBase, nil
 	}
@@ -30,12 +31,12 @@ func (s *Server) adminBase() (string, error) {
 	if err != nil || site["EPDG_IP"] == "" {
 		return "", errors.New("the kit is not installed on this node")
 	}
-	return "http://" + s.adminHostPort(), nil
+	return "http://" + s.adminResolve(ctx, site["EPDG_IP"]), nil
 }
 
-// adminHostPort is where the ePDG daemon's admin API answers on this node: the loopback address, never the SWu
-// service address (phones reach that one over Wi-Fi). An owner override of api.listen_address that names one
-// address is followed; the wildcard means loopback.
+// adminHostPort is where the ePDG daemon's admin API answers on this node from this release on: the loopback
+// address, never the SWu service address (phones reach that one over Wi-Fi). An owner override of
+// api.listen_address that names one address is followed; the wildcard means loopback.
 func (s *Server) adminHostPort() string {
 	host, port := "127.0.0.1", "8080"
 	if st := Stacks["epdg"]; st != nil {
@@ -50,13 +51,62 @@ func (s *Server) adminHostPort() string {
 	return net.JoinHostPort(host, port)
 }
 
+// adminLegacyHostPort is where a daemon started before the move answers: the service address, which only this
+// host's own processes may use (a transitional listener of the daemon). TRANSITIONAL, with it.
+func (s *Server) adminLegacyHostPort(serviceIP string) string {
+	_, port, _ := net.SplitHostPort(s.adminHostPort())
+	return net.JoinHostPort(serviceIP, port)
+}
+
+// adminCacheTTL is how long a working address is trusted before it is probed again.
+const adminCacheTTL = 10 * time.Second
+
+// adminResolve returns the address the daemon answers on: the configured one first, then the legacy service
+// address (a daemon that started before the move, kept running through an upgrade). The working one is remembered
+// briefly. When neither answers the configured one is returned, so the caller's own error names it.
+func (s *Server) adminResolve(ctx context.Context, serviceIP string) string {
+	primary := s.adminHostPort()
+	s.admMu.Lock()
+	if s.admHP != "" && s.admFor == primary && s.cfg.Now().Sub(s.admAt) < adminCacheTTL {
+		hp := s.admHP
+		s.admMu.Unlock()
+		return hp
+	}
+	s.admMu.Unlock()
+	cands := []string{primary}
+	if legacy := s.adminLegacyHostPort(serviceIP); legacy != primary {
+		cands = append(cands, legacy)
+	}
+	for _, hp := range cands {
+		if s.adminAnswers(ctx, hp) {
+			s.admMu.Lock()
+			s.admHP, s.admFor, s.admAt = hp, primary, s.cfg.Now()
+			s.admMu.Unlock()
+			return hp
+		}
+	}
+	return primary
+}
+
+func (s *Server) adminAnswers(ctx context.Context, hp string) bool {
+	cctx, cancel := context.WithTimeout(ctx, 1500*time.Millisecond)
+	defer cancel()
+	req, _ := http.NewRequestWithContext(cctx, "GET", "http://"+hp+"/api/v1/health", nil)
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		return false
+	}
+	resp.Body.Close()
+	return resp.StatusCode == 200
+}
+
 func (s *Server) adminGet(w http.ResponseWriter, r *http.Request, _ *Owner) {
 	rest := r.PathValue("rest")
 	if !adminPath.MatchString(rest) {
 		s.problem(w, 404, "epdg.path", "not a path of the ePDG's admin API this API forwards")
 		return
 	}
-	base, err := s.adminBase()
+	base, err := s.adminBase(r.Context())
 	if err != nil {
 		s.problem(w, 503, "epdg.down", err.Error())
 		return
@@ -121,7 +171,7 @@ func (s *Server) adminRelease(w http.ResponseWriter, r *http.Request, _ *Owner) 
 		s.audit.Write(AuditEntry{Action: "epdg.release", Target: imsi, Result: result, Remote: clientIP(r),
 			Detail: map[string]any{"cause": in.Cause, "status": status}})
 	}
-	base, err := s.adminBase()
+	base, err := s.adminBase(r.Context())
 	if err != nil {
 		audit("failed", 503)
 		s.problem(w, 503, "epdg.down", err.Error())

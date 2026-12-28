@@ -33,8 +33,11 @@ ACL in front of it. Never bind the SWu service address the phones reach.
 controller reads `http://127.0.0.1:8080/api/v1/status` for its health check, and
 the kit's management API forwards the calls to it for EasyManager
 (`/api/v1/epdg/...`, owner token). An upgraded node moves to the loopback address
-when `install.sh` and `pair.sh render` write the new files; the controller and the
-daemon must restart together (see `deploy/README.md`).
+when `install.sh` and `pair.sh render` write the new files. For one release the kit
+also sets `api.legacy_listen_address` (the service address): a transitional second
+listener that serves only connections from this host itself, so a controller or
+management API of the previous release keeps working during an upgrade (see
+`deploy/README.md`). Phones and other hosts get nothing there.
 
 ## Conventions
 

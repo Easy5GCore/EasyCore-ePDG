@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"path/filepath"
 	"sync"
+	"time"
 
 	"github.com/Easy5GCore/EasyCore-HA/hostjob"
 	"github.com/Easy5GCore/EasyCore-HA/ownerclaim"
@@ -40,6 +41,11 @@ type Server struct {
 	// alerts remembers when each derived alert began (alerts_http.go).
 	alerts alerts.Tracker
 	// ctlTried is the stale controller process the automatic restart has tried (controller.go).
+	// admMu guards the remembered address of the daemon's admin API (admin.go).
+	admMu    sync.Mutex
+	admHP    string
+	admFor   string
+	admAt    time.Time
 	ctlMu    sync.Mutex
 	ctlTried string
 	// insp holds the mock-restore stages (inspect.go).
