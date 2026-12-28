@@ -59,7 +59,7 @@ export SWU_LOAD_SUBSCRIBERS=~/swu-load-subscribers.local.json
 ./swu-load down                 # delete the IKE SAs, remove containers and network
 ```
 
-Options of `up`: `--mcc/--mnc` (default from the file's plmn), `--apn`, `--dpd 15` / `--dpd-timeout 30` (seconds),
+Options of `up`: `--mcc/--mnc` (default from the file's plmn), `--apn`, `--dpd 15` / `--dpd-timeout 30` (seconds), `--epdg-auth eap|pubkey` (default eap: the UE always offers EAP-only authentication, RFC 5998, and an ePDG that takes it authenticates with the EAP MSK, not its certificate),
 `--delete-delay 1`, `--stagger 0.25` (seconds between UE starts), `--dns`. `down --purge` also deletes the event logs.
 
 Measuring a move: `swu-load up 16 ...`, `traffic --call 1`, `traffic --call 2`, open `watch` in a second terminal,

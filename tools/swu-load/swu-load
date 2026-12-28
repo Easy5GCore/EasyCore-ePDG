@@ -155,7 +155,7 @@ def cmd_up(args):
         shutil.copy(args.ca, os.path.join(d, "ca.pem"))
         cfg = {
             "name": "ue%02d" % i, "index": i - 1, "imsi": sub["imsi"], "k": sub["k"], "opc": sub["opc"],
-            "apn": apn, "ca": "/state/ca.pem", "dpd": args.dpd, "dpd_timeout": args.dpd_timeout,
+            "apn": apn, "ca": "/state/ca.pem", "dpd": args.dpd, "dpd_timeout": args.dpd_timeout, "epdg_auth": args.epdg_auth,
             "idi": "0%s@nai.epc.mnc%s.mcc%s.3gppnetwork.org" % (sub["imsi"], mnc, mcc),
             "stagger": round(min(i - 1, 40) * args.stagger, 2),
             "delete_delay": args.delete_delay,
@@ -405,6 +405,8 @@ def main():
     u.add_argument("--apn")
     u.add_argument("--dpd", type=int, default=15, help="DPD interval seconds (default 15)")
     u.add_argument("--dpd-timeout", type=int, default=30)
+    u.add_argument("--epdg-auth", choices=["eap", "pubkey"], default="eap",
+                   help="how the ePDG must authenticate: eap = EAP-only (RFC 5998, which the UE always offers and the ePDG may choose), pubkey = its certificate (default eap)")
     u.add_argument("--delete-delay", type=float, default=1.0,
                    help="wait before re-establishing after a plain IKE Delete (default 1s)")
     u.add_argument("--stagger", type=float, default=0.25, help="seconds between UE starts")

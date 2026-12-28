@@ -283,7 +283,9 @@ class UE:
             "rekey_time": "0s",
             "reauth_time": "0s",
             "local": {"auth": "eap-aka", "id": c["idi"], "eap_id": c["idi"]},
-            "remote": {"auth": "pubkey"},
+            # The UE always offers EAP-only authentication (RFC 5998); an ePDG that takes it authenticates with the
+            # EAP MSK instead of its certificate, so the remote round must allow it (--epdg-auth eap, the default).
+            "remote": {"auth": c.get("epdg_auth", "eap")},
             "children": {CHILD: {
                 "esp_proposals": ["aes256-sha256-ecp256", "aes256-sha256"],
                 "local_ts": ["dynamic"], "remote_ts": ["0.0.0.0/0"],
