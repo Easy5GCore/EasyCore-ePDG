@@ -97,6 +97,8 @@ type EPDGConfig struct {
 type LoggingConfig struct {
 	Level string
 	File  string
+	// Console also writes the JSON log to stderr (container stdout/stderr: journal, docker logs).
+	Console bool
 }
 
 type SWMConfig struct {
@@ -279,6 +281,8 @@ func setValue(cfg *Config, section, key, value string) error {
 			cfg.Logging.Level = value
 		case "file":
 			cfg.Logging.File = value
+		case "console":
+			return setBool(value, &cfg.Logging.Console, section, key)
 		}
 	case "swm":
 		switch key {
@@ -395,8 +399,9 @@ func setValue(cfg *Config, section, key, value string) error {
 func Default() *Config {
 	return &Config{
 		Logging: LoggingConfig{
-			Level: "info",
-			File:  "/var/log/vectorcore/epdg/epdg.log",
+			Level:   "info",
+			File:    "/var/log/vectorcore/epdg/epdg.log",
+			Console: true,
 		},
 		IKEv2: IKEv2Config{
 			ListenAddr:           "0.0.0.0",

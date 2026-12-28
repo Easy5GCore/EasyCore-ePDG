@@ -286,7 +286,8 @@ The config file uses a simple `section: / key: value` format. An annotated examp
 | Key | Default | Description |
 |---|---|---|
 | `level` | `info` | Log level: `debug`, `info`, `warn`, `error` |
-| `file` | `/var/log/vectorcore/epdg/epdg.log` | Log file path |
+| `console` | `true` | Also write the JSON log to stderr (container console): node journal, `docker logs`, the management API Logs view and log shipping |
+| `file` | `/var/log/vectorcore/epdg/epdg.log` | Log file path; empty disables the file sink (the kit sets it empty: journald rotates the console log) |
 
 ### `ikev2` — IKEv2 / SWu interface
 

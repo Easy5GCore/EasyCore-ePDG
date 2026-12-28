@@ -478,3 +478,27 @@ func TestMergeAAAAddsKeysTheTemplateLacks(t *testing.T) {
 		t.Error("not deterministic")
 	}
 }
+
+func TestLoggingFileEmptyAndConsoleSetting(t *testing.T) {
+	var file, console *SField
+	for i := range EPDGFields {
+		switch EPDGFields[i].Key {
+		case "logging.file":
+			file = &EPDGFields[i]
+		case "logging.console":
+			console = &EPDGFields[i]
+		}
+	}
+	if file == nil || console == nil {
+		t.Fatal("logging.file or logging.console missing")
+	}
+	if v, err := file.normalize(""); err != nil || v != "" {
+		t.Fatalf("empty logging.file: %q %v", v, err)
+	}
+	if v, err := console.normalize("false"); err != nil || v != "false" {
+		t.Fatalf("console false: %q %v", v, err)
+	}
+	if _, err := console.normalize("maybe"); err == nil {
+		t.Fatal("console accepts a non-boolean")
+	}
+}

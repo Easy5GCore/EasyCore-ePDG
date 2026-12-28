@@ -86,7 +86,8 @@ var EPDGFields = []SField{
 	fe("epdg.mnc_length", "Identity", "MNC Length", "Digits of the MNC: 2 or 3.", "", "2", "3").req().der(),
 
 	fe("logging.level", "Logging", "Log Level", "How much the ePDG logs. debug is very chatty: it logs per packet decisions.", "info", "debug", "info", "warn", "error").req(),
-	ft("logging.file", "Logging", "Log File", "The log file inside the container (the kit maps it to the host's log directory).", "/var/log/vectorcore/epdg/epdg.log"),
+	ft("logging.file", "Logging", "Log File", "The log file inside the container (the kit maps it to the host's log directory).", "/var/log/vectorcore/epdg/epdg.log").opt(),
+	fb("logging.console", "Logging", "Console (Journal)", "Also write the log to the container's console: it reaches the node's journal (epdg-main.service), the Logs view of the management API and log shipping. The kit turns it on and leaves Log File empty, so journald rotates the log.", "true"),
 
 	fb("api.enabled", "Admin API", "Admin API Enabled", "The admin API on TCP 8080, on this node's loopback address. EasyManager's Subscribers, Sessions and Data Plane pages read it through the management API: turning it off blinds them.", "false"),
 	fa("api.listen_address", "Admin API", "Listen Address", "The address the admin API binds. The kit binds 127.0.0.1: the admin API lists subscribers and must not be reachable from the SWu service address the phones use. The management API and the HA controller read it there.", "127.0.0.1"),

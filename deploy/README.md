@@ -52,7 +52,7 @@ What `install.sh` writes:
 /opt/epdg/epdg/epdg.yaml                 the ePDG
 /opt/epdg/aaa/aaa.config                 the AAA
 /opt/epdg/certs/{ca.crt,epdg.crt,epdg.key}   made once, kept afterwards
-/opt/epdg/run/{epdg-log,aaa-log}/        logs
+/opt/epdg/run/{epdg-log,aaa-log}/        the AAA's logs; the ePDG logs to the console (journal of epdg-main.service, docker logs), epdg-log stays empty
 /var/lib/epdg/state/                     the ePDG's GTP-C restart counter
 /etc/sysctl.d/90-easycore-epdg.conf      forwarding on, reverse-path filtering off
 /etc/docker/daemon.json                  only when absent: Docker without iptables rules, bounded logs

@@ -14,7 +14,8 @@ epdg:
 
 logging:
   level: debug
-  file: /var/log/vectorcore/epdg/epdg.log
+  console: true
+  file: ""
 
 # The admin API (sessions, clients, stats, /metrics, release) is for this node only: it answers on the loopback
 # address, never on the SWu service address the phones reach over Wi-Fi. The HA controller and the kit's management
