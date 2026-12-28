@@ -13,6 +13,9 @@ import (
 	"vectorcore-epdg/internal/config"
 )
 
+// stderr is the console sink; a variable so tests can capture it.
+var stderr io.Writer = os.Stderr
+
 type Logger struct {
 	*slog.Logger
 	close func() error
@@ -43,8 +46,12 @@ func New(cfg config.LoggingConfig, debugConsole bool) (*Logger, error) {
 		}
 	}
 
-	if debugConsole {
-		handlers = append(handlers, jsonHandler(os.Stderr, slog.LevelDebug))
+	// One stderr handler at most: debug console wins (always Debug), else the configured level.
+	switch {
+	case debugConsole:
+		handlers = append(handlers, jsonHandler(stderr, slog.LevelDebug))
+	case cfg.Console:
+		handlers = append(handlers, jsonHandler(stderr, level))
 	}
 	if len(handlers) == 0 {
 		return nil, fmt.Errorf("no logging sink configured")

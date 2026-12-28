@@ -14,7 +14,8 @@ epdg:
 
 logging:
   level: info
-  file: /var/log/vectorcore/epdg/epdg.log
+  console: true
+  file: ""
 
 api:
   enabled: true

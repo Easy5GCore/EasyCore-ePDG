@@ -112,3 +112,25 @@ func TestReleaseOnErrorIndicationDefaultsTrue(t *testing.T) {
 		t.Fatal("Default() ReleaseOnErrorIndication = false")
 	}
 }
+
+func TestLoggingConsoleDefaultsTrueAndParses(t *testing.T) {
+	if !Default().Logging.Console {
+		t.Fatal("Default() Logging.Console = false")
+	}
+	cfg, err := Load("../../config/epdg.yaml") // the example has no logging.console key
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.Logging.Console {
+		t.Fatal("absent key: Console = false, want true")
+	}
+	if err := setValue(cfg, "logging", "file", ""); err != nil || cfg.Logging.File != "" {
+		t.Fatalf("empty file: %v %q", err, cfg.Logging.File)
+	}
+	if err := setValue(cfg, "logging", "console", "false"); err != nil || cfg.Logging.Console {
+		t.Fatalf("set false: %v %v", err, cfg.Logging.Console)
+	}
+	if err := setValue(cfg, "logging", "console", "maybe"); err == nil {
+		t.Fatal("want error for non-boolean")
+	}
+}
