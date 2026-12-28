@@ -1,0 +1,444 @@
+#!/usr/bin/env python3
+"""swu-load: synthetic Wi-Fi Calling (SWu) UEs to test ePDG moves and failovers.
+
+  swu-load up N --subscribers FILE --ca CA.pem --epdg ADDR [--epdg ADDR2 ...]
+  swu-load up N --subscribers FILE --ca CA.pem --epdg-name NAME --dns SERVER
+  swu-load status [--json]       swu-load watch        swu-load down
+  swu-load traffic --call UE [--kbps 40] | --stop [UE|all]
+  swu-load mark [LABEL]          swu-load report [--json] [--since-start]
+  swu-load build
+
+One Docker container per UE (strongSwan + eap-aka-3gpp). State, generated
+secrets and event logs live in $SWU_LOAD_STATE (default /var/tmp/swu-load-state),
+never in the repository.
+"""
+import argparse
+import glob
+import json
+import os
+import shutil
+import subprocess
+import sys
+import time
+
+HERE = os.path.dirname(os.path.realpath(__file__))
+STATE = os.environ.get("SWU_LOAD_STATE", "/var/tmp/swu-load-state")
+IMAGE = os.environ.get("SWU_LOAD_IMAGE", "swu-load:latest")
+NETWORK = os.environ.get("SWU_LOAD_NETWORK", "swu-load")
+PREFIX = "swu-ue-"
+LABEL = "swu-load=1"
+
+
+def die(msg, code=1):
+    sys.stderr.write("swu-load: %s\n" % msg)
+    sys.exit(code)
+
+
+def docker(*args, check=True, capture=True):
+    r = subprocess.run(("docker",) + args, capture_output=capture, text=True)
+    if check and r.returncode != 0:
+        die("docker %s failed: %s" % (" ".join(args[:2]), (r.stderr or "").strip()))
+    return r
+
+
+def ue_dirs():
+    return sorted(glob.glob(os.path.join(STATE, "ue-*")))
+
+
+def jload(path, default=None):
+    try:
+        with open(path) as f:
+            return json.load(f)
+    except Exception:
+        return default
+
+
+# ---------------------------------------------------------------- helpers
+def plmn_parts(plmn, mcc=None, mnc=None):
+    if not mcc:
+        mcc = plmn[:3]
+    if not mnc:
+        mnc = plmn[3:]
+    return mcc, mnc.zfill(3)
+
+
+def mask(imsi):
+    return "***" + imsi[-4:]
+
+
+def percentile(vals, p):
+    """Linear-interpolated percentile of a non-empty list."""
+    v = sorted(vals)
+    if len(v) == 1:
+        return v[0]
+    k = (len(v) - 1) * p / 100.0
+    lo = int(k)
+    hi = min(lo + 1, len(v) - 1)
+    return v[lo] + (v[hi] - v[lo]) * (k - lo)
+
+
+def read_events(since=0.0):
+    ev = []
+    for d in ue_dirs():
+        try:
+            with open(os.path.join(d, "events.jsonl")) as f:
+                for line in f:
+                    try:
+                        e = json.loads(line)
+                    except ValueError:
+                        continue
+                    if e.get("ts", 0) >= since:
+                        ev.append(e)
+        except OSError:
+            pass
+    ev.sort(key=lambda e: e["ts"])
+    return ev
+
+
+def last_mark():
+    marks = jload(os.path.join(STATE, "marks.json"), [])
+    return marks[-1] if marks else None
+
+
+def select_ues(sel):
+    """UE selector: 'all', a 1-based number or the last digits of the IMSI."""
+    out = []
+    for d in ue_dirs():
+        cfg = jload(os.path.join(d, "status.json"), {}) or {}
+        meta = jload(os.path.join(d, "public.json"), {}) or {}
+        idx = int(os.path.basename(d).split("-")[1])
+        imsi = meta.get("imsi", "")
+        if sel == "all" or sel == str(idx) or (len(sel) >= 4 and imsi.endswith(sel)):
+            out.append(d)
+    return out
+
+
+# ---------------------------------------------------------------- commands
+def cmd_build(args):
+    r = subprocess.run(["docker", "build", "-f", os.path.join(HERE, "image", "Dockerfile"),
+                        "-t", IMAGE] + (["--no-cache"] if getattr(args, "no_cache", False) else []) + [HERE])
+    if r.returncode:
+        die("image build failed")
+
+
+def image_present():
+    return docker("image", "inspect", IMAGE, check=False).returncode == 0
+
+
+def cmd_up(args):
+    if not image_present():
+        cmd_build(args)
+    subs = jload(args.subscribers)
+    if not subs or "subscribers" not in subs:
+        die("cannot read subscribers file %s" % args.subscribers)
+    if args.n > len(subs["subscribers"]):
+        die("asked for %d UEs, subscribers file has %d" % (args.n, len(subs["subscribers"])))
+    if args.epdg_name:
+        if not args.dns:
+            die("--epdg-name needs --dns SERVER")
+    elif not args.epdg:
+        die("give --epdg ADDRESS (repeatable) or --epdg-name NAME --dns SERVER")
+    if not os.path.isfile(args.ca):
+        die("CA file %s not found (the ePDG CA PEM; certificate validation is never skipped)" % args.ca)
+    mcc, mnc = plmn_parts(subs.get("plmn", ""), args.mcc, args.mnc)
+    apn = args.apn or subs.get("apn", "ims")
+    if docker("ps", "-aq", "--filter", "label=" + LABEL).stdout.strip():
+        die("UEs already exist; run 'swu-load down' first")
+    shutil.rmtree(STATE, ignore_errors=True)
+    os.makedirs(STATE, mode=0o700)
+    if docker("network", "inspect", NETWORK, check=False).returncode != 0:
+        docker("network", "create", NETWORK)
+    for i in range(1, args.n + 1):
+        sub = subs["subscribers"][i - 1]
+        d = os.path.join(STATE, "ue-%02d" % i)
+        os.makedirs(d, mode=0o700)
+        shutil.copy(args.ca, os.path.join(d, "ca.pem"))
+        cfg = {
+            "name": "ue%02d" % i, "index": i - 1, "imsi": sub["imsi"], "k": sub["k"], "opc": sub["opc"],
+            "apn": apn, "ca": "/state/ca.pem", "dpd": args.dpd, "dpd_timeout": args.dpd_timeout,
+            "idi": "0%s@nai.epc.mnc%s.mcc%s.3gppnetwork.org" % (sub["imsi"], mnc, mcc),
+            "stagger": round(min(i - 1, 40) * args.stagger, 2),
+            "delete_delay": args.delete_delay,
+        }
+        if args.epdg_name:
+            cfg.update(epdg_name=args.epdg_name, dns=args.dns)
+        else:
+            cfg["addrs"] = [args.epdg[(i - 1) % len(args.epdg)]]
+        p = os.path.join(d, "agent.json")
+        with open(p, "w") as f:
+            json.dump(cfg, f)
+        os.chmod(p, 0o600)
+        # non-secret view for the CLI (selectors)
+        jdump(os.path.join(d, "public.json"), {"imsi": sub["imsi"]})
+        docker("run", "-d", "--name", PREFIX + "%02d" % i, "--network", NETWORK, "--label", LABEL,
+               "--cap-add", "NET_ADMIN", "-v", "%s:/state" % d, IMAGE)
+        print("started %s%02d (%s)" % (PREFIX, i, mask(sub["imsi"])))
+    jdump(os.path.join(STATE, "marks.json"), [{"ts": time.time(), "label": "up"}])
+
+
+def jdump(path, obj):
+    with open(path, "w") as f:
+        json.dump(obj, f)
+
+
+def cmd_down(args):
+    ids = docker("ps", "-aq", "--filter", "label=" + LABEL).stdout.split()
+    if ids:
+        docker("stop", "-t", "8", *ids, check=False)
+        docker("rm", "-f", *ids, check=False)
+    docker("network", "rm", NETWORK, check=False)
+    if args.purge:
+        shutil.rmtree(STATE, ignore_errors=True)
+    else:
+        # keep events for 'report', drop the generated secrets
+        for d in ue_dirs():
+            for fn in ("agent.json", "ca.pem"):
+                try:
+                    os.remove(os.path.join(d, fn))
+                except OSError:
+                    pass
+    print("down: %d container(s) removed" % len(ids))
+
+
+def collect_status():
+    running = set(docker("ps", "--filter", "label=" + LABEL, "--format", "{{.Names}}", check=False).stdout.split())
+    rows = []
+    now = time.time()
+    for d in ue_dirs():
+        idx = int(os.path.basename(d).split("-")[1])
+        st = jload(os.path.join(d, "status.json"), {}) or {}
+        meta = jload(os.path.join(d, "public.json"), {}) or {}
+        state = st.get("state", "starting")
+        if PREFIX + "%02d" % idx not in running:
+            state = "dead"
+        elif st and now - st.get("updated", 0) > 5:
+            state = "stale"
+        rows.append({
+            "ue": idx, "imsi": meta.get("imsi", st.get("imsi", "")), "state": state,
+            "epdg": st.get("epdg"), "inner_ip": st.get("inner_ip"), "pcscf": st.get("pcscf") or [],
+            "reconnects": st.get("reconnects", 0), "last_reconnect_s": st.get("last_reconnect_s"),
+            "outage_s": st.get("outage_s"), "cause": st.get("cause"),
+            "traffic": (st.get("traffic") or {}),
+        })
+    return rows
+
+
+def fmt(v, nd=2):
+    if v is None:
+        return "-"
+    if isinstance(v, float):
+        return ("%." + str(nd) + "f") % v
+    return str(v)
+
+
+def render_table(rows, full=False):
+    hdr = ["UE", "IMSI", "STATE", "EPDG", "INNER IPV4", "P-CSCF", "RECON", "LAST(s)", "OUTAGE(s)", "CALL"]
+    out = [hdr]
+    for r in rows:
+        t = r["traffic"]
+        out.append([str(r["ue"]), r["imsi"] if full else mask(r["imsi"]), r["state"], fmt(r["epdg"]),
+                    fmt(r["inner_ip"]), ",".join(r["pcscf"]) or "-", str(r["reconnects"]),
+                    fmt(r["last_reconnect_s"]), fmt(r["outage_s"]),
+                    ("%gkbps" % t.get("kbps", 0)) if t.get("on") else "-"])
+    w = [max(len(x[i]) for x in out) for i in range(len(hdr))]
+    return "\n".join("  ".join(c.ljust(w[i]) for i, c in enumerate(x)).rstrip() for x in out)
+
+
+def cmd_status(args):
+    rows = collect_status()
+    if args.json:
+        for r in rows:
+            if not args.full_imsi:
+                r["imsi"] = mask(r["imsi"])
+        print(json.dumps({"ues": rows, "ts": round(time.time(), 3)}, indent=2))
+    else:
+        print(render_table(rows, args.full_imsi) if rows else "no UEs (swu-load up N ...)")
+
+
+def fmt_event(e):
+    t = time.strftime("%H:%M:%S", time.localtime(e["ts"])) + ".%03d" % int((e["ts"] % 1) * 1000)
+    ue = e["ue"]
+    if e["ev"] == "down":
+        return "%s %s DOWN      cause=%s addr=%s" % (t, ue, e.get("cause"), e.get("addr"))
+    if e["ev"] == "up":
+        if e.get("initial"):
+            return "%s %s UP        initial %.2fs addr=%s ip=%s" % (t, ue, e.get("connect_s", 0), e.get("addr"), e.get("ip"))
+        return "%s %s RE-ESTAB  after %.2fs cause=%s addr=%s ip=%s" % (
+            t, ue, e.get("reconnect_s", 0), e.get("cause"), e.get("addr"), e.get("ip"))
+    if e["ev"] == "fail":
+        return "%s %s ATTEMPT-FAILED addr=%s %s" % (t, ue, e.get("addr"), e.get("err", ""))
+    return "%s %s %s" % (t, ue, e)
+
+
+def cmd_watch(args):
+    tty = sys.stdout.isatty() and not args.plain
+    seen = 0
+    log = []
+    try:
+        while True:
+            ev = read_events(0)
+            if args.events_only or not tty:
+                for e in ev[seen:]:
+                    print(fmt_event(e), flush=True)
+                seen = len(ev)
+            else:
+                log = ev
+                sys.stdout.write("\033[H\033[2J")
+                print("swu-load watch  %s   (Ctrl-C to quit)\n" % time.strftime("%H:%M:%S"))
+                print(render_table(collect_status(), args.full_imsi))
+                print("\nevents (latest %d):" % args.lines)
+                for e in log[-args.lines:]:
+                    print("  " + fmt_event(e))
+                sys.stdout.flush()
+            time.sleep(args.interval)
+    except KeyboardInterrupt:
+        pass
+
+
+def cmd_traffic(args):
+    if args.stop:
+        targets = select_ues(args.stop if args.stop is not True else "all")
+        on = False
+    else:
+        if not args.call:
+            die("traffic needs --call UE or --stop [UE|all]")
+        targets = select_ues(args.call)
+        on = True
+    if not targets:
+        die("no such UE")
+    for d in targets:
+        jdump(os.path.join(d, "control.json"), {"traffic": {"on": on, "kbps": args.kbps, "dst": args.dst}})
+        print("%s: traffic %s" % (os.path.basename(d), ("%gkbps" % args.kbps) if on else "off"))
+
+
+def cmd_mark(args):
+    p = os.path.join(STATE, "marks.json")
+    marks = jload(p, [])
+    marks.append({"ts": time.time(), "label": args.label or "mark"})
+    os.makedirs(STATE, exist_ok=True)
+    jdump(p, marks)
+    print("mark set at %s (%s)" % (time.strftime("%H:%M:%S"), marks[-1]["label"]))
+
+
+def build_report(since, events):
+    drops = [e for e in events if e["ev"] == "down"]
+    recs = [e for e in events if e["ev"] == "up" and not e.get("initial")]
+    fails = [e for e in events if e["ev"] == "fail"]
+
+    def stats(vals):
+        if not vals:
+            return None
+        return {"n": len(vals), "min": round(min(vals), 3), "p50": round(percentile(vals, 50), 3),
+                "p90": round(percentile(vals, 90), 3), "p95": round(percentile(vals, 95), 3),
+                "p99": round(percentile(vals, 99), 3), "max": round(max(vals), 3),
+                "mean": round(sum(vals) / len(vals), 3)}
+
+    causes = sorted({e.get("cause") for e in recs if e.get("cause")})
+    rep = {
+        "since": round(since, 3), "drops": len(drops), "reestablished": len(recs),
+        "ues_dropped": len({e["ue"] for e in drops}), "failed_attempts": len(fails),
+        "reconnect_s": stats([e["reconnect_s"] for e in recs]),
+        "by_cause": {c: stats([e["reconnect_s"] for e in recs if e.get("cause") == c]) for c in causes},
+        "by_address": {},
+    }
+    for a in sorted({e.get("addr") for e in recs if e.get("addr")}):
+        rep["by_address"][a] = stats([e["reconnect_s"] for e in recs if e.get("addr") == a])
+    # first drop to last re-establish: the length of the whole event (a move of N UEs)
+    if drops and recs:
+        rep["window_s"] = round(max(e["ts"] for e in recs) - min(e["ts"] for e in drops), 3)
+    return rep
+
+
+def cmd_report(args):
+    since = 0.0
+    label = "start"
+    if not args.since_start:
+        m = last_mark()
+        if m:
+            since, label = m["ts"], m.get("label", "mark")
+    ev = read_events(since)
+    rep = build_report(since, ev)
+    rep["mark"] = label
+    cur_down = [r for r in collect_status() if r["state"] in ("down", "connecting") and r["outage_s"]]
+    rep["still_down"] = [{"ue": r["ue"], "outage_s": r["outage_s"]} for r in cur_down]
+    if args.json:
+        print(json.dumps(rep, indent=2))
+        return
+    print("report since mark '%s' (%s)" % (label, time.strftime("%H:%M:%S", time.localtime(since)) if since else "start"))
+    print("  drops: %d on %d UE(s), re-established: %d, failed attempts: %d, still down: %d" % (
+        rep["drops"], rep["ues_dropped"], rep["reestablished"], rep["failed_attempts"], len(cur_down)))
+    if "window_s" in rep:
+        print("  first drop to last re-establish: %.2fs" % rep["window_s"])
+
+    def line(name, st):
+        if not st:
+            return
+        print("  %-14s n=%-3d min=%.2f p50=%.2f p90=%.2f p95=%.2f p99=%.2f max=%.2f mean=%.2f  (s)" % (
+            name, st["n"], st["min"], st["p50"], st["p90"], st["p95"], st["p99"], st["max"], st["mean"]))
+
+    line("reconnect", rep["reconnect_s"])
+    for c, st in rep["by_cause"].items():
+        line("  cause=" + c, st)
+    for a, st in rep["by_address"].items():
+        line("  to " + a, st)
+    for r in rep["still_down"]:
+        print("  UE %d still down for %.1fs" % (r["ue"], r["outage_s"]))
+    if not rep["drops"]:
+        print("  (no drops since the mark; set it with 'swu-load mark' just before the move)")
+
+
+def main():
+    ap = argparse.ArgumentParser(prog="swu-load", description=__doc__.split("\n")[0])
+    sp = ap.add_subparsers(dest="cmd", required=True)
+    b = sp.add_parser("build", help="build the container image")
+    b.add_argument("--no-cache", action="store_true")
+    b.set_defaults(fn=cmd_build)
+    u = sp.add_parser("up", help="start N UEs")
+    u.add_argument("n", type=int)
+    u.add_argument("--subscribers", default=os.environ.get("SWU_LOAD_SUBSCRIBERS"), required=not os.environ.get("SWU_LOAD_SUBSCRIBERS"))
+    u.add_argument("--epdg", action="append", help="ePDG SWu address; repeat to spread UEs round-robin")
+    u.add_argument("--epdg-name", help="resolve this name per UE (needs --dns)")
+    u.add_argument("--dns", help="DNS server for --epdg-name")
+    u.add_argument("--ca", required=True, help="ePDG CA certificate PEM")
+    u.add_argument("--mcc")
+    u.add_argument("--mnc")
+    u.add_argument("--apn")
+    u.add_argument("--dpd", type=int, default=15, help="DPD interval seconds (default 15)")
+    u.add_argument("--dpd-timeout", type=int, default=30)
+    u.add_argument("--delete-delay", type=float, default=1.0,
+                   help="wait before re-establishing after a plain IKE Delete (default 1s)")
+    u.add_argument("--stagger", type=float, default=0.25, help="seconds between UE starts")
+    u.set_defaults(fn=cmd_up)
+    d = sp.add_parser("down", help="stop and remove all UEs")
+    d.add_argument("--purge", action="store_true", help="also delete event logs")
+    d.set_defaults(fn=cmd_down)
+    s = sp.add_parser("status")
+    s.add_argument("--json", action="store_true")
+    s.add_argument("--full-imsi", action="store_true")
+    s.set_defaults(fn=cmd_status)
+    w = sp.add_parser("watch")
+    w.add_argument("--interval", type=float, default=1.0)
+    w.add_argument("--lines", type=int, default=15)
+    w.add_argument("--plain", action="store_true", help="no screen redraw, print events as they come")
+    w.add_argument("--events-only", action="store_true")
+    w.add_argument("--full-imsi", action="store_true")
+    w.set_defaults(fn=cmd_watch)
+    t = sp.add_parser("traffic")
+    t.add_argument("--call", metavar="UE", help="UE number, IMSI tail or 'all'")
+    t.add_argument("--stop", nargs="?", const=True, metavar="UE")
+    t.add_argument("--kbps", type=float, default=40)
+    t.add_argument("--dst", help="inner destination (default: the UE's P-CSCF)")
+    t.set_defaults(fn=cmd_traffic)
+    m = sp.add_parser("mark")
+    m.add_argument("label", nargs="?")
+    m.set_defaults(fn=cmd_mark)
+    r = sp.add_parser("report")
+    r.add_argument("--json", action="store_true")
+    r.add_argument("--since-start", action="store_true")
+    r.set_defaults(fn=cmd_report)
+    args = ap.parse_args()
+    args.fn(args)
+
+
+if __name__ == "__main__":
+    main()

@@ -1,0 +1,5 @@
+# local state and generated secrets never belong here
+*.local.json
+*.local.pem
+state/
+__pycache__/
