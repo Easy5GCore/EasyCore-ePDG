@@ -4,7 +4,7 @@ go 1.27.5
 
 require (
 	filippo.io/age v1.4.0
-	github.com/Easy5GCore/EasyCore-HA v0.5.5
+	github.com/Easy5GCore/EasyCore-HA v0.5.7
 	gopkg.in/yaml.v3 v3.0.1
 )
 
