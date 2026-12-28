@@ -66,6 +66,13 @@ var Fields = []Field{
 	{Key: "EPDG_MODE", Group: "service", Kind: "enum", Enum: []string{"active-standby", "dual-active"}, Label: "ePDG Mode", Help: "active-standby: one node serves the ePDG, the other waits. dual-active: the ePDG serves on both nodes, each holding some of the SWu address buckets (SWU_BUCKETS); the AAA stays active-standby. Needs a pair with S2B_SOURCE and SWM_IDENTITY set to node, SWU_BUCKETS, and a controller with dual-active support. Switch modes with POST /api/v1/ha/mode, not by editing this alone: the kit's written sequence moves one node at a time.", Default: "active-standby", Network: true},
 	{Key: "SWU_BUCKETS", Group: "service", Kind: "ipv4list", Label: "SWu Address Buckets", Help: "2 to 16 IPv4 addresses (an even number), space separated; the first is the ePDG Service Address (bucket 0). The ePDG's IKE listens on every one in both modes; in dual-active each is held by one node at a time and announced into OSPF by it. Not the AAA address. Keep them inside the OSPF import networks. Empty: no buckets.", Network: true},
 	{Key: "SWU_PREFERRED", Group: "service", Kind: "text", Label: "Preferred Node Per Bucket", Help: "One of a or b for each bucket, space separated, in the order of SWu Address Buckets: the node that takes that bucket by default. Empty: a b a b ... (even buckets to node a).", Default: ""},
+	{Key: "SWU_WEIGHT_A", Group: "service", Kind: "int", Label: "Weight Of Node A", Help: "0 to 100, not both weights 0. The preferred split of the SWu address buckets: node A prefers round(buckets x A / (A + B)) of them, at least one for each node with a weight; 0 means that node prefers none. A call runs on the node that holds the phone's tunnel, and the tunnel lands on the node that holds the SWu address the phone connected to: the weights act when a phone attaches, never on a call in progress. Applied live (no restart).", Default: "50"},
+	{Key: "SWU_WEIGHT_B", Group: "service", Kind: "int", Label: "Weight Of Node B", Help: "0 to 100, not both weights 0. See Weight Of Node A. Applied live (no restart).", Default: "50"},
+	{Key: "BUCKET_AUTO_HANDBACK", Group: "service", Kind: "enum", Enum: []string{"on", "off"}, Label: "Automatic Hand Back", Help: "on: a preferred node takes its buckets back after a failover, once the hold-down has passed and no call is up on them. off: buckets stay where they are until an operator uses Hand Back. Applied live.", Default: "on"},
+	{Key: "BUCKET_HOLD_DOWN", Group: "service", Kind: "text", Label: "Hold-Down Before Hand Back", Help: "1m to 24h (10m, 2h): how long a preferred node waits before it takes a bucket back. Applied live.", Default: "10m"},
+	{Key: "BUCKET_MAX_MOVES", Group: "service", Kind: "int", Label: "Max Bucket Moves Per 10 Minutes", Help: "1 to 100: moves across the pair in 10 minutes (hand-backs and operator moves; a forced move is not counted). A bucket that moves too often is pinned. Applied live.", Default: "6"},
+	{Key: "CALL_QUIET_SEC", Group: "service", Kind: "int", Label: "Call-Free Window (Seconds)", Help: "1 to 3600: a tunnel counts as call-free when no media above the RTP rate passed in this window. Applied live.", Default: "30"},
+	{Key: "CALL_RTP_BPS", Group: "service", Kind: "int", Label: "Call Media Threshold (Bytes Per Second)", Help: "1 to 10000000: media at or above this rate is a call. Applied live.", Default: "8000"},
 	{Key: "NODE_ID", Group: "pair", Kind: "enum", Enum: []string{"a", "b"}, Label: "Node Letter", Help: "Set on a pair node only.", PerNode: true},
 	{Key: "MGMT_IP", Group: "pair", Kind: "ipv4", Label: "Management Address", PerNode: true},
 	{Key: "LINK_IP", Group: "pair", Kind: "ipv4", Label: "Pair Link Address (ha0)", PerNode: true},
@@ -133,6 +140,21 @@ var (
 	reOSPFKey = regexp.MustCompile(`^[A-Za-z0-9._+/=@%^~:,-]{1,16}$`)
 )
 
+var reHold = regexp.MustCompile(`^([0-9]{1,4})([mh])$`)
+
+func holdMinutes(m []string) int {
+	n, _ := strconv.Atoi(m[1])
+	if m[2] == "h" {
+		n *= 60
+	}
+	return n
+}
+
+// liveKeys are the keys a dual-active node takes without a restart or a re-render of anything but the controller's file:
+// the controller re-reads them with `easycore-ha buckets reload`.
+var liveKeys = map[string]bool{"SWU_WEIGHT_A": true, "SWU_WEIGHT_B": true, "BUCKET_AUTO_HANDBACK": true, "BUCKET_HOLD_DOWN": true,
+	"BUCKET_MAX_MOVES": true, "CALL_QUIET_SEC": true, "CALL_RTP_BPS": true, "SWU_PREFERRED": true}
+
 func cidrOK(c string) bool { _, err := netip.ParsePrefix(c); return err == nil }
 func ipOK(c string) bool   { a, err := netip.ParseAddr(c); return err == nil && a.Is4() }
 
@@ -167,7 +189,7 @@ func validateValue(f Field, v string) error {
 		}
 	case "int":
 		var n int
-		if _, err := fmt.Sscanf(v, "%d", &n); err != nil || fmt.Sprint(n) != v || n < 0 || n > 65535 {
+		if _, err := fmt.Sscanf(v, "%d", &n); err != nil || fmt.Sprint(n) != v || n < 0 || (n > 65535 && f.Key != "CALL_RTP_BPS") {
 			return errors.New("is not a number")
 		}
 		if f.Key == "TRANSIT_PREFIX" && n > 32 {
@@ -177,6 +199,22 @@ func validateValue(f Field, v string) error {
 		case "OSPF_HELLO", "OSPF_DEAD", "OSPF_COST":
 			if n < 1 {
 				return errors.New("must be 1 to 65535")
+			}
+		case "SWU_WEIGHT_A", "SWU_WEIGHT_B":
+			if n > 100 {
+				return errors.New("must be 0 to 100")
+			}
+		case "BUCKET_MAX_MOVES":
+			if n < 1 || n > 100 {
+				return errors.New("must be 1 to 100")
+			}
+		case "CALL_QUIET_SEC":
+			if n < 1 || n > 3600 {
+				return errors.New("must be 1 to 3600 seconds")
+			}
+		case "CALL_RTP_BPS":
+			if n < 1 || n > 10000000 {
+				return errors.New("must be 1 to 10000000 bytes per second")
 			}
 		}
 	case "ospfkey":
@@ -200,7 +238,11 @@ func validateValue(f Field, v string) error {
 			return errors.New("has the wrong number of digits")
 		}
 	case "text":
-		if f.Key == "SWU_PREFERRED" {
+		if f.Key == "BUCKET_HOLD_DOWN" {
+			if m := reHold.FindStringSubmatch(v); m == nil || holdMinutes(m) < 1 || holdMinutes(m) > 1440 {
+				return errors.New("must be 1m to 24h (10m, 2h)")
+			}
+		} else if f.Key == "SWU_PREFERRED" {
 			for _, x := range strings.Fields(v) {
 				if x != "a" && x != "b" {
 					return fmt.Errorf("%q is not a or b", x)
@@ -252,6 +294,12 @@ func validateSite(vals map[string]string) []string {
 		errs = append(errs, "S2B_SOURCE node needs NODE_LOOPBACK, the node's own address")
 	}
 	errs = append(errs, validateBuckets(vals)...)
+	wa, wb := orStr(vals["SWU_WEIGHT_A"], "50"), orStr(vals["SWU_WEIGHT_B"], "50")
+	if a, e1 := strconv.Atoi(wa); e1 == nil {
+		if b, e2 := strconv.Atoi(wb); e2 == nil && a == 0 && b == 0 {
+			errs = append(errs, "SWU_WEIGHT_A and SWU_WEIGHT_B must not both be 0: no node would take a bucket")
+		}
+	}
 	if vals["NODE_ID"] != "" {
 		for _, k := range []string{"MGMT_IP", "TRANSIT_IP", "NODE_LOOPBACK", "LINK_IP", "UPSTREAM_RID", "PEER_NODE_NAME", "PEER_MGMT_IP", "PEER_TRANSIT_IP", "PEER_LOOPBACK", "PEER_LINK_IP"} {
 			if vals[k] == "" {
@@ -584,6 +632,21 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, _ *Owner)
 	appliedRaw, netChanged := s.applyPlan(cur)
 	confirm := in.ConfirmNetwork == nil || *in.ConfirmNetwork
 	ha := cur["NODE_ID"] != ""
+	if ha && cur["EPDG_MODE"] == "dual-active" && len(appliedRaw) > 0 && onlyLiveKeys(appliedRaw, cur) {
+		// only the load-balancing keys changed: the controller's file is rendered again and the controller reloads it,
+		// nothing is restarted and no network file is touched
+		title := "Apply the load-balancing settings (live)"
+		j, err := s.jobs.Submit("settings.apply", title, func(ctx context.Context, jc *JobCtx) error {
+			return s.doApplyLive(ctx, jc, raw, in.DryRun)
+		})
+		if err != nil {
+			s.problem(w, 429, "busy", err.Error())
+			return
+		}
+		s.audit.Write(AuditEntry{Action: "settings.apply", Target: j.ID, Result: "queued", Remote: clientIP(r), Detail: map[string]any{"dry_run": in.DryRun, "live": true}})
+		s.json(w, 202, map[string]any{"job_id": j.ID, "network_changed": false, "network_rerender": false, "confirm_armed": false, "live": true})
+		return
+	}
 	title := "Apply the site settings"
 	if in.DryRun {
 		title = "Show what applying the site settings would change"
@@ -597,6 +660,50 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, _ *Owner)
 	}
 	s.audit.Write(AuditEntry{Action: "settings.apply", Target: j.ID, Result: "queued", Remote: clientIP(r), Detail: map[string]any{"dry_run": in.DryRun, "network_changed": netChanged, "network": in.Network}})
 	s.json(w, 202, map[string]any{"job_id": j.ID, "network_changed": netChanged, "network_rerender": in.Network || netChanged, "confirm_armed": netChanged && confirm && !in.DryRun})
+}
+
+// onlyLiveKeys: the keys that differ between the applied site file and cur are all live keys, and there is at least one.
+func onlyLiveKeys(appliedRaw []byte, cur map[string]string) bool {
+	applied, err := parseSite(string(appliedRaw))
+	if err != nil {
+		return false
+	}
+	n := 0
+	for _, f := range Fields {
+		if applied[f.Key] != cur[f.Key] {
+			if !liveKeys[f.Key] {
+				return false
+			}
+			n++
+		}
+	}
+	return n > 0
+}
+
+// doApplyLive renders the controller's file again and has the controller re-read the balancing keys.
+func (s *Server) doApplyLive(ctx context.Context, jc *JobCtx, siteRaw []byte, dry bool) error {
+	if dry {
+		return s.step(ctx, jc, "pair.sh render --dry-run: the controller's file", s.kitCmd("pair.sh", false, "--dry-run", "render"))
+	}
+	if err := s.step(ctx, jc, "pair.sh render: the controller's file", s.kitCmd("pair.sh", false, "render")); err != nil {
+		return err
+	}
+	jc.Logf("== easycore-ha buckets reload (no restart)")
+	m, res, err := s.ctl(ctx, 30*time.Second, nil, "buckets", "reload", "-json")
+	if m == nil {
+		return fmt.Errorf("easycore-ha buckets reload failed: %v: %s", err, tail(res.Output, 3))
+	}
+	if acc, _ := m["accepted"].(bool); !acc {
+		reason, _ := m["reason"].(string)
+		return fmt.Errorf("the controller did not take the new settings: %s", reason)
+	}
+	if b, e := json.Marshal(m); e == nil {
+		jc.Logf("%s", b)
+	}
+	s.markApplied()
+	_ = writeFile(s.appliedFile(), siteRaw, 0o600)
+	jc.SetResult("live", true)
+	return nil
 }
 
 // applyPlan is the last applied site file and whether a network key differs from it.

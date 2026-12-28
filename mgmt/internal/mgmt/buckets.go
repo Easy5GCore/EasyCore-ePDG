@@ -64,6 +64,10 @@ func (s *Server) bucketsView(ctx context.Context) (map[string]any, error) {
 
 func (s *Server) bucketsGet(w http.ResponseWriter, r *http.Request, _ *Owner) {
 	m, err := s.bucketsView(r.Context())
+	if err != nil && s.siteVal("EPDG_MODE") != "dual-active" {
+		// active-standby: there are no buckets; the controller prints this too (an older controller does not know the command)
+		m, err = map[string]any{"mode": "active-standby"}, nil
+	}
 	if err != nil {
 		s.problem(w, 503, "buckets.down", "the HA controller does not answer on this node: "+err.Error())
 		return
@@ -563,6 +567,71 @@ func (s *Server) swuRelease(w http.ResponseWriter, r *http.Request, _ *Owner) {
 	s.audit.Write(AuditEntry{Action: "epdg.swu.release", Target: addr, Result: res, Remote: clientIP(r), Detail: map[string]any{"cause": in["cause"], "skip_calls": in["skip_calls"], "status": code}})
 	if err != nil {
 		s.problem(w, 503, "epdg.down", "the ePDG's admin API does not answer on this node")
+		return
+	}
+	s.relay(w, code, b)
+}
+
+// eventsQuery checks after and limit (numbers) and returns them.
+func eventsQuery(r *http.Request) (after, limit string, ok bool) {
+	for _, k := range []string{"after", "limit"} {
+		if v := r.URL.Query().Get(k); v != "" {
+			if n, err := strconv.ParseUint(v, 10, 63); err != nil || (k == "limit" && (n < 1 || n > 10000)) {
+				return "", "", false
+			}
+		}
+	}
+	return r.URL.Query().Get("after"), r.URL.Query().Get("limit"), true
+}
+
+// bucketsEvents is GET /buckets/events?after=&limit=: the controller's event feed (bucket_adopt, bucket_release, bucket_move,
+// conflict, pinned, weight_change), `easycore-ha buckets events -after N -limit M -json`, unchanged.
+func (s *Server) bucketsEvents(w http.ResponseWriter, r *http.Request, _ *Owner) {
+	after, limit, ok := eventsQuery(r)
+	if !ok {
+		s.problem(w, 422, "events.query", "after is a sequence number, limit is 1 to 10000")
+		return
+	}
+	args := []string{"buckets", "events"}
+	if after != "" {
+		args = append(args, "-after", after)
+	}
+	if limit != "" {
+		args = append(args, "-limit", limit)
+	}
+	m, res, err := s.ctl(r.Context(), 20*time.Second, nil, append(args, "-json")...)
+	if m == nil {
+		if err == nil {
+			err = errors.New("the answer is not JSON")
+		}
+		s.problem(w, 503, "buckets.down", "the HA controller does not answer on this node: "+err.Error()+" "+strings.TrimSpace(tail(res.Output, 2)))
+		return
+	}
+	w.Header().Set("Cache-Control", "no-store")
+	s.json(w, 200, m)
+}
+
+// epdgEvents is GET /epdg/events?after=&limit=: the daemon's tunnel and call feed, GET /api/v1/events, forwarded unchanged.
+func (s *Server) epdgEvents(w http.ResponseWriter, r *http.Request, _ *Owner) {
+	after, limit, ok := eventsQuery(r)
+	if !ok {
+		s.problem(w, 422, "events.query", "after is a sequence number, limit is 1 to 10000")
+		return
+	}
+	q := ""
+	for _, kv := range [][2]string{{"after", after}, {"limit", limit}} {
+		if kv[1] != "" {
+			if q == "" {
+				q = "?"
+			} else {
+				q += "&"
+			}
+			q += kv[0] + "=" + kv[1]
+		}
+	}
+	code, b, err := s.daemon(r.Context(), "GET", "/api/v1/events"+q, nil, 10*time.Second)
+	if err != nil {
+		s.problem(w, 503, "epdg.down", "the ePDG's admin API does not answer on this node (normal while it is not serving)")
 		return
 	}
 	s.relay(w, code, b)

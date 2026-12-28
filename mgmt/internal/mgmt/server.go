@@ -105,6 +105,8 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/v1/epdg/swu-addresses/{addr}/release", own(s.swuRelease))
 	m.HandleFunc("POST /api/v1/epdg/restart", own(s.epdgRestart))
 	m.HandleFunc("GET /api/v1/buckets", own(s.bucketsGet))
+	m.HandleFunc("GET /api/v1/buckets/events", own(s.bucketsEvents))
+	m.HandleFunc("GET /api/v1/epdg/events", own(s.epdgEvents))
 	m.HandleFunc("POST /api/v1/buckets/move", own(s.bucketsMove))
 	m.HandleFunc("POST /api/v1/buckets/drain", own(s.bucketsDrain))
 	m.HandleFunc("POST /api/v1/buckets/undrain", own(s.bucketsUndrain))

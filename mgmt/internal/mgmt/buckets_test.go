@@ -78,6 +78,7 @@ func TestBucketsStateIsTheControllersAnswer(t *testing.T) {
 	if c, _ := e.do(t, "GET", "/api/v1/buckets", "", nil); c != 401 {
 		t.Fatalf("no token: %d", c)
 	}
+	e.pairSite(t, dualSite...) // dual-active: a controller that does not answer is an error (active-standby answers its mode)
 	if c, b := e.do(t, "GET", "/api/v1/buckets", tok, nil); c != 503 || !strings.Contains(string(b), "buckets.down") {
 		t.Fatalf("controller down: %d %s", c, b)
 	}
@@ -98,7 +99,6 @@ func TestBucketsStateIsTheControllersAnswer(t *testing.T) {
 		t.Fatalf("answer changed: %s", b)
 	}
 	// the live status carries it too, in dual-active only
-	e.pairSite(t, dualSite...)
 	e.run.answer["easycore-ha status -json"] = `{"role":"active"}`
 	_, b = e.do(t, "GET", "/api/v1/status", tok, nil)
 	var st map[string]any
@@ -641,5 +641,189 @@ func TestManagedFilesCoverTheNewKitFiles(t *testing.T) {
 	}
 	if !contains(kitUnits, "epdg-serve.service") {
 		t.Error("epdg-serve.service is not one of the kit's units")
+	}
+}
+
+// ---- load balancing: live apply, events, the active-standby answer
+
+func TestOnlyTheBalancingKeysApplyLiveWithAReload(t *testing.T) {
+	e := newEnv(t)
+	tok := e.claim(t)
+	e.pairSite(t, dualSite...)
+	e.run.answer["easycore-ha buckets reload"] = okAnswer
+	apply := func() (int, Job) {
+		c, b := e.do(t, "POST", "/api/v1/settings/apply", tok, applyIn{})
+		var a struct {
+			JobID string `json:"job_id"`
+			Live  bool   `json:"live"`
+		}
+		_ = json.Unmarshal(b, &a)
+		if c != 202 {
+			t.Fatalf("apply %d %s", c, b)
+		}
+		return map[bool]int{true: 1, false: 0}[a.Live], waitJob(t, e, tok, a.JobID)
+	}
+	// the first apply is a full one (nothing was applied before); it records the site file as applied
+	if live, j := apply(); live != 0 || j.State != JobDone {
+		t.Fatalf("first apply: live %d %s %s", live, j.State, j.Error)
+	}
+	put := func(v map[string]string) {
+		if c, b := e.do(t, "PUT", "/api/v1/settings", tok, putSettingsIn{Values: v, AcceptHandEdits: true}); c != 200 {
+			t.Fatalf("put %v: %d %s", v, c, b)
+		}
+	}
+	e.run.mu.Lock()
+	e.run.calls = nil
+	e.run.mu.Unlock()
+	put(map[string]string{"SWU_WEIGHT_A": "75", "SWU_WEIGHT_B": "25", "BUCKET_HOLD_DOWN": "30m", "SWU_PREFERRED": ""})
+	live, j := apply()
+	if live != 1 || j.State != JobDone || j.Result["live"] != true {
+		t.Fatalf("live apply: live %d %s %s %v", live, j.State, j.Error, j.Log)
+	}
+	if !e.run.ran("pair.sh --site "+e.s.cfg.Site+" render") || !e.run.ran("easycore-ha buckets reload -json") {
+		t.Fatal("no render and reload")
+	}
+	for _, no := range []string{"network.sh", "install.sh", "serve restart", "systemctl restart", "easycore-ha.service"} {
+		if e.run.ran(no) {
+			t.Errorf("a live apply ran %s", no)
+		}
+	}
+	// the same again: nothing differs from what was applied, so it is the ordinary path
+	if live, _ := apply(); live != 0 {
+		t.Error("an apply with no change was live")
+	}
+	// a balancing key together with another key is the ordinary apply
+	put(map[string]string{"SWU_WEIGHT_A": "60", "MNC": "02"})
+	if live, _ := apply(); live != 0 {
+		t.Error("a mixed change was live")
+	}
+	// a refused reload fails the job
+	put(map[string]string{"CALL_QUIET_SEC": "45"})
+	e.run.answer["easycore-ha buckets reload"] = `{"accepted":false,"reason":"bad weights"}`
+	if live, j := apply(); live != 1 || j.State != JobFailed || !strings.Contains(j.Error, "bad weights") {
+		t.Fatalf("refused reload: live %d %s %s", live, j.State, j.Error)
+	}
+}
+
+func TestEventFeedsAreForwardedUnchanged(t *testing.T) {
+	d, base := newFakeDaemon(t)
+	e := newEnvWith(t, nil, func(c *Config) { c.AdminBase = base })
+	tok := e.claim(t)
+	// the controller's feed
+	const feed = `{"boot_id":"b1","next":8,"events":[{"seq":7,"at":"2026-12-28T10:00:00Z","type":"bucket_move","from":"a","to":"b","reason":"drain","released":3,"skipped_calls":[],"duration_ms":2100}]}`
+	e.run.answer["easycore-ha buckets events"] = feed
+	c, b := e.do(t, "GET", "/api/v1/buckets/events?after=5&limit=100", tok, nil)
+	if c != 200 || !strings.Contains(string(b), `"type":"bucket_move"`) || !strings.Contains(string(b), `"boot_id":"b1"`) {
+		t.Fatalf("%d %s", c, b)
+	}
+	if !e.run.ran("easycore-ha buckets events -after 5 -limit 100 -json") {
+		t.Error("the CLI line")
+	}
+	e.do(t, "GET", "/api/v1/buckets/events", tok, nil)
+	if !e.run.ran("easycore-ha buckets events -json") {
+		t.Error("no query: the CLI line")
+	}
+	for _, q := range []string{"after=x", "limit=0", "limit=99999", "after=-1"} {
+		if c, _ := e.do(t, "GET", "/api/v1/buckets/events?"+q, tok, nil); c != 422 {
+			t.Errorf("%s: %d", q, c)
+		}
+	}
+	// the daemon's feed: a proxy of GET /api/v1/events, JSON as it is. The fake daemon answers 404 for it, so teach it
+	if c, _ := e.do(t, "GET", "/api/v1/epdg/events?after=3&limit=50", tok, nil); c != 404 {
+		t.Errorf("a daemon without the feed: %d", c)
+	}
+	if d.reqs[len(d.reqs)-1] != "GET /api/v1/events?after=3&limit=50" {
+		t.Errorf("proxied as %v", d.reqs)
+	}
+	if c, _ := e.do(t, "GET", "/api/v1/epdg/events?limit=x", tok, nil); c != 422 {
+		t.Errorf("bad limit: %d", c)
+	}
+	if c, _ := e.do(t, "GET", "/api/v1/epdg/events", "", nil); c != 401 {
+		t.Errorf("no token: %d", c)
+	}
+	if e.auditHas(t, "buckets.events") || e.auditHas(t, "epdg.events") {
+		t.Error("reads are not audited")
+	}
+}
+
+func TestEventProxyPassesTheDaemonJSON(t *testing.T) {
+	const feed = `{"boot_id":"x","next":3,"events":[{"seq":2,"type":"call_start","imsi":"001010000000001","ebi":6,"qci":1}]}`
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.URL.Path != "/api/v1/events" {
+			w.WriteHeader(404)
+			return
+		}
+		_, _ = io.WriteString(w, feed)
+	}))
+	defer srv.Close()
+	e := newEnvWith(t, nil, func(c *Config) { c.AdminBase = srv.URL })
+	tok := e.claim(t)
+	c, b := e.do(t, "GET", "/api/v1/epdg/events?after=1", tok, nil)
+	if c != 200 || strings.TrimSpace(string(b)) != feed {
+		t.Fatalf("%d %s", c, b)
+	}
+}
+
+func TestBucketsOnAnActiveStandbyNodeIsTheModeOnly(t *testing.T) {
+	e := newEnv(t)
+	tok := e.claim(t)
+	// the controller prints it
+	e.run.answer["easycore-ha buckets -json"] = `{"mode":"active-standby"}`
+	c, b := e.do(t, "GET", "/api/v1/buckets", tok, nil)
+	if c != 200 || strings.TrimSpace(string(b)) != `{"mode":"active-standby"}` {
+		t.Fatalf("%d %s", c, b)
+	}
+	// an older controller that does not know the command: the kit answers the same
+	delete(e.run.answer, "easycore-ha buckets -json")
+	c, b = e.do(t, "GET", "/api/v1/buckets", tok, nil)
+	if c != 200 || !strings.Contains(string(b), `"mode":"active-standby"`) {
+		t.Fatalf("fallback: %d %s", c, b)
+	}
+}
+
+func TestBalancingKeysAreValidated(t *testing.T) {
+	for k, bad := range map[string][]string{"SWU_WEIGHT_A": {"101", "-1", "x"}, "SWU_WEIGHT_B": {"101"}, "BUCKET_AUTO_HANDBACK": {"maybe"},
+		"BUCKET_HOLD_DOWN": {"30s", "0m", "25h", "1500m", "10", "m"}, "BUCKET_MAX_MOVES": {"0", "101"}, "CALL_QUIET_SEC": {"0", "3601"}, "CALL_RTP_BPS": {"0", "10000001"}} {
+		for _, v := range bad {
+			if validateValue(fieldByKey[k], v) == nil {
+				t.Errorf("%s=%q was accepted", k, v)
+			}
+		}
+	}
+	for k, good := range map[string][]string{"SWU_WEIGHT_A": {"0", "50", "100"}, "BUCKET_AUTO_HANDBACK": {"on", "off"}, "BUCKET_HOLD_DOWN": {"1m", "10m", "1440m", "24h", "2h"},
+		"BUCKET_MAX_MOVES": {"1", "6", "100"}, "CALL_QUIET_SEC": {"1", "30", "3600"}, "CALL_RTP_BPS": {"1", "8000", "10000000"}} {
+		for _, v := range good {
+			if err := validateValue(fieldByKey[k], v); err != nil {
+				t.Errorf("%s=%q: %v", k, v, err)
+			}
+		}
+	}
+	site := map[string]string{"SWU_WEIGHT_A": "0", "SWU_WEIGHT_B": "0", "EPDG_IP": "203.0.113.10", "AAA_IP": "203.0.113.11", "PGW_GTPC_IP": "198.51.100.37", "MCC": "001", "MNC": "01", "XDP_IF": "ens19"}
+	found := false
+	for _, e := range validateSite(site) {
+		found = found || strings.Contains(e, "must not both be 0")
+	}
+	if !found {
+		t.Error("both weights 0 was accepted")
+	}
+	for _, k := range []string{"SWU_WEIGHT_A", "SWU_WEIGHT_B", "BUCKET_AUTO_HANDBACK", "BUCKET_HOLD_DOWN", "BUCKET_MAX_MOVES", "CALL_QUIET_SEC", "CALL_RTP_BPS"} {
+		f := fieldByKey[k]
+		if f.Help == "" || f.Label == "" || f.Default == "" || f.Network {
+			t.Errorf("%s: catalogue entry %+v", k, f)
+		}
+	}
+}
+
+func TestTheFirewallBaseKeepsSWmOpenFromTheNodeLoopbacks(t *testing.T) {
+	e := newEnv(t)
+	e.pairSite(t, dualSite...)
+	open := false
+	for _, r := range e.s.firewallBase() {
+		if r.Proto == "tcp" && len(r.Ports) == 1 && r.Ports[0] == "3868" && !r.Management {
+			open = true
+		}
+	}
+	if !open {
+		t.Error("TCP 3868 (SWm, the AAA's Diameter) is not open to every source in the base rules")
 	}
 }

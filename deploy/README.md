@@ -252,6 +252,31 @@ Make Active still moves only that role.
 | `SWU_BUCKETS` | (empty) | The bucket addresses. Set (in either mode), the ePDG's `ikev2.listen_addrs` lists them: IKE listens on every one |
 | `SWU_PREFERRED` | `a b a b ...` | The node that takes each bucket by default, one of `a` or `b` per bucket |
 
+**Load balancing, status and history.** A call runs on the node that holds the phone's tunnel, and the tunnel lands on the
+node that holds the SWu address the phone connected to. So weighting acts **when a phone attaches** (which addresses each
+node holds now), never on a call in progress; a bucket never moves while calls are up on it unless an operator forces it.
+
+| Site key | Default | Meaning |
+| --- | --- | --- |
+| `SWU_WEIGHT_A`, `SWU_WEIGHT_B` | 50, 50 | 0 to 100, not both 0. The preferred split of the buckets: node A prefers round(K x A / (A + B)), at least one for each node with a weight, none for a weight of 0 (that node is emptied by hand-back). The buckets alternate between the nodes within the split, so both get low indexes (50/50 of 4: `a b a b`; 75/25 of 4: `a b a a`; 100/0: `a a a a`). `SWU_PREFERRED`, when set, overrides the computed split |
+| `BUCKET_AUTO_HANDBACK` | `on` | `off`: buckets stay where a failover left them until an operator hands them back |
+| `BUCKET_HOLD_DOWN` | `10m` | 1m to 24h: how long a preferred node waits before it takes a bucket back |
+| `BUCKET_MAX_MOVES` | 6 | 1 to 100: moves per 10 minutes across the pair (a forced move is not counted) |
+| `CALL_QUIET_SEC`, `CALL_RTP_BPS` | 30, 8000 | A tunnel is call-free when no media above that rate (bytes per second) passed in that many seconds |
+
+They render into the controller's `buckets:` section (`weights`, `auto_handback`, `hold_down`, `max_moves_per_10m`,
+`call_free`). A `POST /api/v1/settings/apply` that changes **only** these keys (and `SWU_PREFERRED`) on a dual-active node renders the
+controller's file again and runs `easycore-ha buckets reload`: nothing restarts, no network file is touched, no 120 s confirm.
+Any other key in the same apply is the ordinary apply. History: `GET /api/v1/buckets/events?after=&limit=` is the controller's
+feed (`bucket_adopt`, `bucket_release`, `bucket_move`, `conflict`, `pinned`, `weight_change`) and `GET /api/v1/epdg/events?after=&limit=`
+is the daemon's (`tunnel_up`, `tunnel_down`, `call_start`, `call_end`); both are `{boot_id, next, events}`, read with `after=<next>`
+and not audited. On an active-standby node `GET /api/v1/buckets` answers `{"mode":"active-standby"}`.
+
+In dual-active the ePDG's own `epdg.yaml` names this node's own address: `swm.local_addr` is `NODE_LOOPBACK` (S2b is on it too,
+`S2B_SOURCE=node`), `gtp.hold_address` and the transitional admin listener on `EPDG_IP` are off (the hold sockets have no
+`IP_FREEBIND`, and `EPDG_IP` is not local on the node without bucket 0), and the file is not synced between the nodes (each renders its own;
+apply on both). The node firewall's base rules keep TCP 3868 open to every source, so SWm from both node loopbacks reaches the AAA.
+
 `active-standby` renders exactly what it rendered before this mode existed (`deploy/tests/as_golden.sh` proves it).
 A bucket's /32 is never configured by the kit: the controller adds it on the node that holds it, and the kit only keeps the
 `swu<i>` links, their FRR stanzas (the controller's `ip ospf cost` lines on them are carried over by `network.sh` as svc0's
@@ -262,7 +287,7 @@ and `easycore-ha bucket ... -json`, unchanged):
 
 | Call | What |
 | --- | --- |
-| `GET /api/v1/buckets` | Mode, term, per-node serving state, every bucket (holder, state, sessions, calls, last move). `GET /api/v1/status` and `/ha` carry `mode`, and in dual-active `buckets` |
+| `GET /api/v1/buckets` | (`{"mode":"active-standby"}` when the node is not dual-active) Mode, term, per-node serving state, every bucket (holder, state, sessions, calls, last move). `GET /api/v1/status` and `/ha` carry `mode`, and in dual-active `buckets` |
 | `POST /api/v1/buckets/move {"address","to","force"}` | One bucket to node `a` or `b`; refused (409 `buckets.refused`, the controller's reason and `skipped_calls` in `result`) while calls are up, unless `force` |
 | `POST /api/v1/buckets/drain {"node","force"}`, `/undrain {"node"}` | All of a node's buckets to the peer (the node keeps serving, takes none), and back |
 | `POST /api/v1/buckets/handback`, `/rebalance` | Preferred holders take their buckets back now (call-free), ignoring the hold-down |
