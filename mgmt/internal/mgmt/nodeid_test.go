@@ -18,6 +18,15 @@ func TestNodeVarsMatchesTheKit(t *testing.T) {
 	if v["S2B_FROM_NODE"] != "true" || v["GTP_HOLD"] != "203.0.113.10" || v["SWM_PER_NODE"] != "true" || v["S2B_IP"] != "203.0.113.10" {
 		t.Fatalf("pair node: %v", v)
 	}
+	pair["EPDG_MODE"] = "dual-active"
+	v = nodeVars(pair)
+	if v["SWM_LOCAL"] != "203.0.113.13" || v["GTP_HOLD"] != "" || v["LEGACY_LISTEN"] != `""` || v["S2B_FROM_NODE"] != "true" {
+		t.Fatalf("dual-active: %v", v)
+	}
+	delete(pair, "EPDG_MODE")
+	if v = nodeVars(pair); v["SWM_LOCAL"] != "203.0.113.10" || v["LEGACY_LISTEN"] != "203.0.113.10" {
+		t.Fatalf("active-standby swm local: %v", v)
+	}
 	single := map[string]string{"EPDG_IP": "203.0.113.10", "NODE_LOOPBACK": "203.0.113.12", "S2B_SOURCE": "node"}
 	if v = nodeVars(single); v["S2B_IP"] != "203.0.113.12" || v["EPDG_NODES"] != "" || v["S2B_FROM_NODE"] != "false" {
 		t.Fatalf("single node: %v", v)

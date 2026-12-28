@@ -450,7 +450,7 @@ func renderTemplate(tmpl string, site map[string]string) string {
 
 // nodeVars is deploy/lib.sh node_vars: the per-node identity values of deploy/epdg.yaml.in (S2B_SOURCE, SWM_IDENTITY).
 func nodeVars(site map[string]string) map[string]string {
-	v := map[string]string{"EPDG_NODES": "", "S2B_IP": site["EPDG_IP"], "S2B_FROM_NODE": "false", "GTP_HOLD": "", "SWM_PER_NODE": "false"}
+	v := map[string]string{"EPDG_NODES": "", "S2B_IP": site["EPDG_IP"], "S2B_FROM_NODE": "false", "GTP_HOLD": "", "SWM_PER_NODE": "false", "SWM_LOCAL": site["EPDG_IP"], "LEGACY_LISTEN": site["EPDG_IP"]}
 	s2bNode, swmNode := site["S2B_SOURCE"] == "node", site["SWM_IDENTITY"] == "node"
 	if id := site["NODE_ID"]; id != "" {
 		a, b := site["NODE_LOOPBACK"], site["PEER_LOOPBACK"]
@@ -466,6 +466,10 @@ func nodeVars(site map[string]string) map[string]string {
 		}
 	} else if s2bNode && site["NODE_LOOPBACK"] != "" {
 		v["S2B_IP"] = site["NODE_LOOPBACK"]
+	}
+	if site["EPDG_MODE"] == "dual-active" && site["NODE_ID"] != "" {
+		// deploy/lib.sh mode_vars: EPDG_IP is bucket 0, not local on the node without it
+		v["GTP_HOLD"], v["SWM_LOCAL"], v["LEGACY_LISTEN"] = "", site["NODE_LOOPBACK"], `""`
 	}
 	return v
 }

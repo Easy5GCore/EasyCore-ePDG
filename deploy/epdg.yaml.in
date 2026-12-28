@@ -32,7 +32,7 @@ api:
   # the admin API on the service address. This second listener answers there only connections that come from an
   # address of this host (an old controller's health check, an old management API); phones and other hosts get
   # nothing. Empty switches it off.
-  legacy_listen_address: @EPDG_IP@
+  legacy_listen_address: @LEGACY_LISTEN@
   metrics_imsi_label: false
 
 ikev2:
@@ -45,7 +45,7 @@ ikev2:
   dpd_timeout: 120
 
 swm:
-  local_addr: @EPDG_IP@
+  local_addr: @SWM_LOCAL@
   peer_addr: @AAA_IP@
   peer_port: 3868
   proto: tcp
