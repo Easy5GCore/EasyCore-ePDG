@@ -285,14 +285,19 @@ HA pair:
 3. Make the standby active (**Make Active** on any EasyCore HA diagram). It starts on the new image. The old active
    node has the new image and files too, and uses them the next time it becomes active.
 
-**The release that moved the admin API to the loopback address** (it used to answer on `EPDG_IP:8080`, which the
-phones reach over Wi-Fi) changes two things that must agree on a node: the daemon's `api.listen_address` in
-`epdg.yaml` (file sync carries it) and the controller's `status_url` and `listen` entry in `/etc/epdg/ha/epdg.yaml`
-(file sync does not carry that one). A controller that still probes `EPDG_IP:8080` finds a new daemon unhealthy. So on
-each node, before it becomes active: `sudo deploy/pair.sh render`, then `systemctl restart easycore-ha.service`. Do the
-standby first (a controller restart is allowed there), then Make Active, then the node that was active (now standby).
-`install.sh` replaces `epdg.yaml` cleanly unless it was edited by hand: then the new file waits next to it as
-`epdg.yaml.new` (`POST /api/v1/settings/kept/{path}` adopts it) and the API keeps answering on the old address.
+**What the upgrade does by itself on a pair node** (the API's upgrade job, and so EasyManager's): after `install.sh --ha`
+and `pair.sh controller` it runs `pair.sh render`, which rewrites the controller's `/etc/epdg/ha/epdg.yaml`, the
+`ha0` files, `/etc/default/easycore-epdg` and `compose.ha.yml` only where they differ (an unchanged file is not touched,
+`networkctl reload` runs only when a network file changed, and a hand-edited file is kept with a `.new` next to it). The
+controller keeps what it read at start, so `GET /api/v1/ha` reports it as stale, with `controller.stale_reason`:
+`binary` (the installed binary was replaced) or `config` (`/etc/epdg/ha/epdg.yaml` was written after the process
+started). A stale controller is restarted by the API on a standby node within 15 seconds, never on the active one.
+
+An upgrade that changes what `pair.sh render` writes for the controller (its `status_url` or listen entries; the admin
+API moved to the loopback address in one such release) is refused on the **active** node with `409`
+(`upgrade.active_controller_config`): its running controller would judge the new daemon by the old settings. Upgrade the
+standby, make it active, then upgrade this node. That is the order EasyManager's ePDG upgrade follows, so it is never
+refused; `"force": true` (form field `force=true`) overrides the refusal.
 
 ### Offline: the release bundle
 
@@ -418,9 +423,9 @@ and syslog, runs one at a time as a job, and `GET /api/v1/jobs/{id}` has its log
 | `POST /api/v1/ha/reseed` | The controller's re-seed of the standby, on its control socket |
 | `GET /api/v1/ha/switchover-key` | The key the packet core signs Make Active with, `{key, key_id}`: HMAC of the pair key, so it opens the signed switchover and nothing else. A secret: owner only, audited with its `key_id`, never logged, never cached. EasyManager gives it to the core (`PUT /ha/cluster/epdg/switchover-key`) |
 | `POST /api/v1/releases`, `GET /api/v1/releases`, `DELETE /api/v1/releases/{version}` | The release bundle store (see "Offline: the release bundle"): a verified upload, the list, delete |
-| `POST /api/v1/ha/restart-controller` | A job: `systemctl restart easycore-ha.service` so it runs the binary an upgrade installed. Refused on the active node; the API also does it by itself on a standby whose controller is stale (`controller.stale` in `GET /ha`) |
+| `POST /api/v1/ha/restart-controller` | A job: `systemctl restart easycore-ha.service` so it runs the binary an upgrade installed. Refused on the active node; the API also does it by itself on a standby whose controller is stale (`controller.stale` and `controller.stale_reason`, `binary` or `config`, in `GET /ha`) |
 | `POST /api/v1/upgrade {release}` | The same upgrade from a staged release bundle: no git fetch from the internet, no image build, no Go build |
-| `POST /api/v1/upgrade` | `ref` + `expected_commit` fetched from github.com/Easy5GCore/EasyCore-ePDG, or an uploaded git bundle with its sha256; then the documented upgrade (`install.sh`, `pair.sh controller`, `pair.sh render`) as a job. A pair is upgraded active first, then Make Active, then the other node, which EasyManager orchestrates |
+| `POST /api/v1/upgrade` (`force`) | `ref` + `expected_commit` fetched from github.com/Easy5GCore/EasyCore-ePDG, or an uploaded git bundle with its sha256; then the documented upgrade (`install.sh`, `pair.sh controller`, `pair.sh render`) as a job. A pair is upgraded active first, then Make Active, then the other node, which EasyManager orchestrates |
 | `GET /api/v1/certs`, `POST /certs/regenerate` | The ePDG and AAA certificates and their expiry; new ones through `gen-certs.sh` |
 | `GET`, `PUT`, `POST /api/v1/owner...` | The owner record, rotate the token, release. `GET /owner/nodes` lists both nodes with their API certificate fingerprints; the peer's is read by a TLS handshake with its management address (`fingerprint_source: probe`; EasyManager compares it with the pin it holds) |
 

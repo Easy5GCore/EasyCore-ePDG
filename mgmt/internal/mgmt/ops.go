@@ -747,6 +747,8 @@ type upgradeIn struct {
 	// ExpectedCommit pins the ref: the upgrade refuses when the ref resolves to another commit.
 	ExpectedCommit string `json:"expected_commit"`
 	DryRun         bool   `json:"dry_run"`
+	// Force: upgrade an active pair node although the upgrade changes the controller's configuration (see upgradeguard.go).
+	Force bool `json:"force"`
 	// Release: the version of a staged release bundle (POST /releases) to upgrade to, instead of a ref.
 	Release string `json:"release"`
 	// RestartController says the caller restarts the controller afterwards (POST /ha/restart-controller); it is only
@@ -766,6 +768,7 @@ func (s *Server) upgrade(w http.ResponseWriter, r *http.Request, _ *Owner) {
 			return
 		}
 		in.Ref, in.ExpectedCommit, in.DryRun = r.FormValue("ref"), r.FormValue("expected_commit"), r.FormValue("dry_run") == "true"
+		in.Force = r.FormValue("force") == "true"
 		in.bundleSHA = strings.ToLower(r.FormValue("sha256"))
 		src, _, err := r.FormFile("bundle")
 		if err != nil {
@@ -813,6 +816,11 @@ func (s *Server) upgrade(w http.ResponseWriter, r *http.Request, _ *Owner) {
 			return
 		}
 		ha := s.siteVal("NODE_ID") != ""
+		if pd := s.upgradePreflight(r.Context(), in, ha); pd != nil {
+			cleanup()
+			s.problem(w, pd.Status, pd.Code, pd.Detail)
+			return
+		}
 		j, err := s.jobs.Submit("upgrade", "Upgrade the kit to release "+in.Release, func(ctx context.Context, jc *JobCtx) error {
 			return s.doUpgradeRelease(ctx, jc, in, ha)
 		})
@@ -840,6 +848,11 @@ func (s *Server) upgrade(w http.ResponseWriter, r *http.Request, _ *Owner) {
 		return
 	}
 	ha := s.siteVal("NODE_ID") != ""
+	if pd := s.upgradePreflight(r.Context(), in, ha); pd != nil {
+		cleanup()
+		s.problem(w, pd.Status, pd.Code, pd.Detail)
+		return
+	}
 	j, err := s.jobs.Submit("upgrade", "Upgrade the kit to "+in.Ref, func(ctx context.Context, jc *JobCtx) error {
 		defer cleanup()
 		return s.doUpgrade(ctx, jc, in, ha)

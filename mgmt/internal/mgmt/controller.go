@@ -10,6 +10,8 @@ package mgmt
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"strconv"
 	"strings"
 	"time"
@@ -22,6 +24,9 @@ type ControllerState struct {
 	RunningVersion   string `json:"running_version,omitempty"`
 	InstalledVersion string `json:"installed_version,omitempty"`
 	Stale            bool   `json:"stale"`
+	// StaleReason says why: "binary" (the installed binary was replaced) or "config" (/etc/epdg/ha/epdg.yaml was
+	// written after the process started, so it still judges the ePDG by the old settings). Empty when not stale.
+	StaleReason string `json:"stale_reason,omitempty"`
 	// Running is false when the unit has no process (nothing to restart).
 	Running bool `json:"running"`
 	pid     int
@@ -45,10 +50,44 @@ func (s *Server) controllerState(ctx context.Context) ControllerState {
 	if err != nil {
 		return c
 	}
-	if c.Stale = strings.HasSuffix(strings.TrimSpace(exe), " (deleted)"); !c.Stale {
-		c.RunningVersion = c.InstalledVersion
+	if c.Stale = strings.HasSuffix(strings.TrimSpace(exe), " (deleted)"); c.Stale {
+		c.StaleReason = "binary"
+		return c
+	}
+	c.RunningVersion = c.InstalledVersion
+	if s.controllerConfigNewer(ctx, pid) {
+		c.Stale, c.StaleReason = true, "config"
 	}
 	return c
+}
+
+// controllerConfigSlack absorbs the clock and rounding difference between the process age (whole seconds) and the
+// file's modification time.
+const controllerConfigSlack = 2 * time.Second
+
+// controllerConfigNewer reports whether the controller's configuration file was written after the process
+// started. The process start is now minus its elapsed seconds (ps -o etimes=); when that cannot be read, or the
+// file is missing, the controller is not called stale.
+func (s *Server) controllerConfigNewer(ctx context.Context, pid int) bool {
+	o, err := s.sh(ctx, "ps", "-o", "etimes=", "-p", strconv.Itoa(pid))
+	if err != nil {
+		return false
+	}
+	secs, err := strconv.ParseInt(strings.TrimSpace(o), 10, 64)
+	if err != nil || secs < 0 {
+		return false
+	}
+	fi, err := os.Stat(s.haConfigPath())
+	if err != nil {
+		return false
+	}
+	started := s.cfg.Now().Add(-time.Duration(secs) * time.Second)
+	return fi.ModTime().After(started.Add(controllerConfigSlack))
+}
+
+// haConfigPath is the controller's configuration file (next to the pair key).
+func (s *Server) haConfigPath() string {
+	return filepath.Join(filepath.Dir(s.cfg.HAPairKey), "epdg.yaml")
 }
 
 // restartControllerJob queues the restart of easycore-ha (the one job both the endpoint and the automatic
@@ -71,7 +110,7 @@ func (s *Server) reconcileController(ctx context.Context) {
 	if !c.Stale || !c.Running {
 		return
 	}
-	key := strconv.Itoa(c.pid) + "/" + c.InstalledVersion
+	key := strconv.Itoa(c.pid) + "/" + c.InstalledVersion + "/" + c.StaleReason
 	s.ctlMu.Lock()
 	done := s.ctlTried == key
 	s.ctlTried = key
@@ -80,7 +119,7 @@ func (s *Server) reconcileController(ctx context.Context) {
 		return
 	}
 	j, err := s.restartControllerJob("restart_controller.auto")
-	d := map[string]any{"pid": c.pid, "installed_version": c.InstalledVersion}
+	d := map[string]any{"pid": c.pid, "installed_version": c.InstalledVersion, "stale_reason": c.StaleReason}
 	if err != nil {
 		s.audit.Write(AuditEntry{Action: "restart_controller.auto", Result: "failed", Detail: d})
 		s.ctlMu.Lock()
