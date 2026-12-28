@@ -94,6 +94,7 @@ var EPDGFields = []SField{
 	fa("api.listen_address", "Admin API", "Listen Address", "The address the admin API binds. The kit binds 127.0.0.1: the admin API lists subscribers and must not be reachable from the SWu service address the phones use. The management API and the HA controller read it there.", "127.0.0.1"),
 	fa("api.legacy_listen_address", "Admin API", "Legacy Listen Address", "TRANSITIONAL, removed in a later release. A second admin API listener on this address that serves only connections from this host itself, so a controller or management API of the previous release keeps working while an upgrade is under way. The kit sets the ePDG service address; empty switches it off.", "").opt(),
 	fi("api.listen_port", "Admin API", "Listen Port", "TCP port of the admin API. EasyManager and the kit read it on the same port.", "8080", 1, 65535),
+	fi("api.events_ring", "Admin API", "Event History Size", "How many tunnel and call events the ePDG keeps in memory for GET /api/v1/events (EasyManager's ePDG History reads them about once a second). A reader that falls behind loses the oldest.", "100000", 100, 5000000).opt(),
 	fb("api.metrics_imsi_label", "Admin API", "IMSI Label On Metrics", "Adds an imsi label to the per-session metrics: one time series per subscriber. Off by default; a large population makes Prometheus heavy.", "false"),
 
 	fa("ikev2.listen_addr", "IKEv2", "Listen Address", "The address of the IKEv2 listeners (UDP 500 and 4500). The kit binds the ePDG service address.", "0.0.0.0").req(),
