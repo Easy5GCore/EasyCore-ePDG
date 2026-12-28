@@ -147,6 +147,7 @@ type SWuReleaseRequest struct {
 	QuietSec   int    `json:"quiet_sec,omitempty" default:"30" minimum:"1" maximum:"120" doc:"window of the active-media check"`
 	RTPBps     uint64 `json:"rtp_bps,omitempty" default:"8000" doc:"ESP bit rate above which an SA has active media"`
 	Parallel   int    `json:"parallel,omitempty" default:"32" minimum:"1" maximum:"1024" doc:"IKE SAs released at once"`
+	Reason     string `json:"reason,omitempty" enum:"release,move,failover,restart" default:"release" doc:"the cause recorded in the history (tunnel_down) of the tunnels released: move when the address is being moved to the peer node"`
 	DeadlineMS int    `json:"deadline_ms,omitempty" default:"2500" minimum:"1" maximum:"60000" doc:"overall bound; releases still running at the deadline are reported as failed and finish in the background"`
 }
 

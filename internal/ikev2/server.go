@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"vectorcore-epdg/internal/config"
+	"vectorcore-epdg/internal/events"
 	"vectorcore-epdg/internal/gtpu"
 	"vectorcore-epdg/internal/s2b"
 	"vectorcore-epdg/internal/session"
@@ -66,6 +67,7 @@ type Server struct {
 	byConn    map[*net.UDPConn]*listener
 
 	// Per-SWu-address operations (swu_addr.go). All optional: nil takes the production source.
+	rec       *events.Recorder                                                        // tunnel and call history (nil: off)
 	media     *mediaTracker                                                           // ESP byte counters over time (active media)
 	qciFn     func(sessionID string) bool                                             // true: the session has a bearer of QCI 1 or 2
 	localFn   func(ip net.IP) bool                                                    // true: ip is on a host interface now
@@ -240,6 +242,9 @@ func (s *Server) SetSWM(c *swm.Client)                 { s.swm = c }
 func (s *Server) SetSessionManager(m *session.Manager) { s.sessions = m }
 func (s *Server) SetS2B(c *s2b.Client)                 { s.s2b = c }
 func (s *Server) SetGTPU(m *gtpu.Manager)              { s.gtpuMgr = m }
+
+// SetEvents connects the history recorder (tunnel_up / tunnel_down).
+func (s *Server) SetEvents(r *events.Recorder) { s.rec = r }
 
 func (s *Server) ListenAndServe(ctx context.Context) error {
 	s.ctx = ctx

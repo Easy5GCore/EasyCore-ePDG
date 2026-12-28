@@ -218,6 +218,7 @@ func (s *Server) fullTeardown(sa *ikeSA, reason string) {
 // same IMSI+APN arrives, and a Delete Session for the old PDN connection could
 // be taken for the new one's (same PAA, same APN). EasyCore fix.
 func (s *Server) fullTeardownOpts(sa *ikeSA, reason string, sendS2BDelete bool) {
+	s.recordDown(sa, reason)
 	s.removeXFRMChildSA(sa)
 
 	// If a CHILD SA rekey was in progress, also remove the pending SA states.

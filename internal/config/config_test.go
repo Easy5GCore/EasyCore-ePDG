@@ -34,6 +34,9 @@ func TestLoadExampleConfig(t *testing.T) {
 	if cfg.API.MetricsIMSILabel {
 		t.Fatalf("API.MetricsIMSILabel = true")
 	}
+	if cfg.API.EventsRing != 100000 {
+		t.Fatalf("API.EventsRing = %d", cfg.API.EventsRing)
+	}
 	if cfg.GTP.EchoIntervalSeconds != 60 {
 		t.Fatalf("GTP.EchoIntervalSeconds = %d", cfg.GTP.EchoIntervalSeconds)
 	}

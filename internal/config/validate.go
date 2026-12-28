@@ -85,6 +85,9 @@ func (c *Config) Validate() error {
 	if c.API.Enabled {
 		requireIP(&errs, c.API.ListenAddress, "api.listen_address")
 		requirePort(&errs, c.API.ListenPort, "api.listen_port")
+		if c.API.EventsRing < 100 || c.API.EventsRing > 5000000 {
+			errs = append(errs, fmt.Errorf("api.events_ring must be between 100 and 5000000"))
+		}
 		if c.API.LegacyListenAddress != "" {
 			requireIP(&errs, c.API.LegacyListenAddress, "api.legacy_listen_address")
 		}

@@ -15,6 +15,7 @@ import (
 
 	"github.com/free5gc/ike/message"
 
+	"vectorcore-epdg/internal/events"
 	"vectorcore-epdg/internal/xfrm"
 )
 
@@ -74,6 +75,7 @@ func (s *Server) ReleaseSessionByNetwork(sessionID, reason string) bool {
 		}
 	}
 
+	s.recordDown(sa, "network:"+reason)
 	s.deleteSA(sa.spiI)
 	s.log.Info("IKE SA torn down", "imsi", sa.imsi, "reason", reason, "spi_i", sa.spiI)
 	return true
@@ -254,6 +256,9 @@ func (s *Server) releaseOne(sa *ikeSA, reactivation bool, maxWait time.Duration)
 			res.DeleteSent = s.sendIKEDelete(sa, reactivation)
 		}
 		sa.state = ikeStateDeleting
+		if sa.downCause.Load() == nil {
+			sa.downCause.Store(events.CauseRelease)
+		}
 		s.fullTeardown(sa, "admin_release")
 		res.Released = true
 		sa.mu.Unlock()
