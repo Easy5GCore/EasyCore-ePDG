@@ -18,13 +18,15 @@
 #   /etc/systemd/networkd.conf.d/10-keep-foreign.conf   networkd never flushes FRR's, Docker's or the ePDG's
 #                                                       routes and rules
 #   /etc/systemd/network/10-svc0.{netdev,network}       dummy svc0 with the service /32s (none with --ha)
+#   /etc/systemd/network/10-swu<i>.{netdev,network}     dual-active only (EPDG_MODE): one dummy link per SWu address bucket,
+#                                                       no address (easycore-ha adds the /32 of the buckets this node holds)
 #   /etc/systemd/network/10-dummy-node.{netdev,network} NODE_LOOPBACK, the node's own /32 (when set)
 #   /etc/systemd/network/20-<TRANSIT_IF>.network        the transit address; table 200 = default via TRANSIT_GW;
 #                                                       rules: OSPF_IMPORT_NETS and the transit network to the
 #                                                       main table (90, 91), each service /32 and the loopback
 #                                                       from table 200 (100); the WIFI_ROUTES (not with --ha)
 #   /etc/systemd/network/20-<TRANSIT_IF>.network.d/40-mtu.conf   when TRANSIT_MTU is set
-#   /etc/frr/daemons (ospfd=yes), /etc/frr/frr.conf     OSPF on the transit NIC, svc0 and dummy-node passive
+#   /etc/frr/daemons (ospfd=yes), /etc/frr/frr.conf     OSPF on the transit NIC, svc0, swu<i> and dummy-node passive
 #
 # FRR is restarted, never reloaded, and only when frr.conf, the transit configuration or networkd's own settings changed: a networkd
 # reconfigure of the transit NIC makes the kernel drop zebra's nexthop groups, and only a restart brings the
@@ -80,10 +82,22 @@ fi
 for n in $SERVICE_IPS_EXTRA; do ipv4 "$n" || die "SERVICE_IPS_EXTRA in $SITE: '$n' is not an IPv4 address"; done
 if [ -n "$NODE_LOOPBACK" ]; then need_ipv4 NODE_LOOPBACK; fi
 if [ "$HA" = 1 ]; then need_set NODE_LOOPBACK; fi
+mode_vars # EPDG_MODE, SWU_BUCKETS and SWU_PREFERRED: BUCKETS
+if [ "$EPDG_MODE" = dual-active ] && [ "$HA" != 1 ]; then die "EPDG_MODE=dual-active is for a pair node: run with --ha"; fi
 NODE_NAME=${NODE_NAME:-$(hostname -s)}
 [[ $NODE_NAME =~ ^[A-Za-z0-9][A-Za-z0-9.-]*$ ]] || die "NODE_NAME is not a host name: '$NODE_NAME'"
 TRANSIT_NET=$(netof "$TRANSIT_IP" "$TRANSIT_PREFIX")
 SVC="$EPDG_IP $AAA_IP $SERVICE_IPS_EXTRA"
+# dual-active: the buckets are never configured here (easycore-ha adds the /32 of each bucket this node holds on its
+# swu<i> link), and EPDG_IP is bucket 0, not a floating address; only the source rule below covers them
+SWU_IFS=()
+RULE_SRC=$SVC # the addresses whose traffic leaves on transit (table 200): the service /32s, and in dual-active the buckets
+if [ "$EPDG_MODE" = dual-active ]; then
+	for ((i = 0; i < ${#BUCKETS[@]}; i++)); do
+		SWU_IFS+=("swu$i")
+		case " $SVC " in *" ${BUCKETS[$i]} "*) ;; *) RULE_SRC="$RULE_SRC ${BUCKETS[$i]}" ;; esac # bucket 0 is EPDG_IP: one rule
+	done
+fi
 # the source of the routes OSPF installs: the node loopback on a pair node (it holds no service /32 until it
 # is active), else the ePDG's own address: it installs its ESP SAs with the source of its route to the phone
 SRC=${NODE_LOOPBACK:-$EPDG_IP}
@@ -108,6 +122,14 @@ printf '[NetDev]\nName=svc0\nKind=dummy\n' >"$ST/svc0.netdev"
 		for a in $SVC; do echo "Address=$a/32"; done
 	fi
 } >"$ST/svc0.network"
+for ((i = 0; i < ${#SWU_IFS[@]}; i++)); do
+	printf '[NetDev]\nName=swu%s\nKind=dummy\n' "$i" >"$ST/swu$i.netdev"
+	{
+		echo "# SWu address bucket $i (${BUCKETS[$i]}), announced into OSPF area $OSPF_AREA by the node that holds it"
+		echo "# Dual-active: the /32 comes from easycore-ha (/run/systemd/network/10-swu$i.network.d) on the holder only"
+		printf '[Match]\nName=swu%s\n\n[Network]\nConfigureWithoutCarrier=yes\n' "$i"
+	} >"$ST/swu$i.network"
+done
 if [ -n "$NODE_LOOPBACK" ]; then
 	printf '[NetDev]\nName=dummy-node\nKind=dummy\n' >"$ST/dummy-node.netdev"
 	{
@@ -126,7 +148,7 @@ fi
 	fi
 	for n in $OSPF_IMPORT_NETS; do printf '\n[RoutingPolicyRule]\nTo=%s\nTable=main\nPriority=90\n' "$n"; done
 	printf '\n[RoutingPolicyRule]\nTo=%s\nTable=main\nPriority=91\n' "$TRANSIT_NET"
-	for a in $SVC $NODE_LOOPBACK; do printf '\n[RoutingPolicyRule]\nFrom=%s/32\nTable=200\nPriority=100\n' "$a"; done
+	for a in $RULE_SRC $NODE_LOOPBACK; do printf '\n[RoutingPolicyRule]\nFrom=%s/32\nTable=200\nPriority=100\n' "$a"; done
 } >"$ST/transit.network"
 if [ -n "$TRANSIT_MTU" ]; then
 	{
@@ -168,20 +190,29 @@ X
 	[ -z "$OSPF_COST" ] || echo " ip ospf cost $OSPF_COST"
 	printf ' ip ospf network broadcast\n ip ospf priority 0\nexit\n!\n'
 	printf 'interface svc0\n ip ospf area %s\n ip ospf passive\nexit\n!\n' "$OSPF_AREA"
+	for i in ${SWU_IFS[@]+"${SWU_IFS[@]}"}; do printf 'interface %s\n ip ospf area %s\n ip ospf passive\nexit\n!\n' "$i" "$OSPF_AREA"; done
 	if [ -n "$NODE_LOOPBACK" ]; then printf 'interface dummy-node\n ip ospf area %s\n ip ospf passive\nexit\n!\n' "$OSPF_AREA"; fi
 	printf 'router ospf\n ospf router-id %s\n timers throttle lsa all 100\nexit\n!\nend\n' "$TRANSIT_IP"
 } >"$ST/frr.conf"
 
-# On a pair node easycore-ha keeps one "ip ospf cost" line on svc0 in frr.conf (the floating cost). Carry it over
-# into the new file, and do not count it as a hand edit: the file minus that line is what was installed.
-if [ "$HA" = 1 ] && [ -r /etc/frr/frr.conf ]; then
-	cost=$(awk '/^interface svc0$/{i=1;next} /^exit/{i=0} i&&/^ ip ospf cost /{print; exit}' /etc/frr/frr.conf)
-	if [ -n "$cost" ]; then
-		awk -v c="$cost" '{print} /^interface svc0$/{i=1} i&&/^ ip ospf passive$/{print c; i=0}' "$ST/frr.conf" >"$ST/frr.conf.c"
-		mv "$ST/frr.conf.c" "$ST/frr.conf"
+# On a pair node easycore-ha keeps one "ip ospf cost" line on svc0 in frr.conf (the floating cost), and in dual-active
+# one on each swu<i> (the bucket costs). Carry them over into the new file, and do not count them as a hand edit: the
+# file minus those lines is what was installed.
+OLD_FRR=${EPDG_FRR_CONF:-/etc/frr/frr.conf} # the live file the controller's cost lines are read from (tests set it)
+if [ "$HA" = 1 ] && [ -r "$OLD_FRR" ]; then
+	carried=0
+	for ifn in svc0 ${SWU_IFS[@]+"${SWU_IFS[@]}"}; do
+		cost=$(awk -v n="$ifn" '$0=="interface " n{i=1;next} /^exit/{i=0} i&&/^ ip ospf cost /{print; exit}' "$OLD_FRR")
+		if [ -n "$cost" ]; then
+			awk -v c="$cost" -v n="$ifn" '{print} $0=="interface " n{i=1} i&&/^ ip ospf passive$/{print c; i=0}' "$ST/frr.conf" >"$ST/frr.conf.c"
+			mv "$ST/frr.conf.c" "$ST/frr.conf"
+			carried=1
+		fi
+	done
+	if [ "$carried" = 1 ]; then
 		BASEF=$PREFIX/.base/etc/frr/frr.conf
 		if [ "$DRY" = 0 ] && [ -e "$BASEF" ]; then
-			awk '/^interface svc0$/{i=1} /^exit/{i=0} !(i&&/^ ip ospf cost /)' /etc/frr/frr.conf | cmp -s - "$BASEF" && cp /etc/frr/frr.conf "$BASEF"
+			awk -v l="svc0 ${SWU_IFS[*]-}" 'BEGIN{n=split(l,a," ");for(k=1;k<=n;k++)w["interface " a[k]]=1} w[$0]{i=1} /^exit/{i=0} !(i&&/^ ip ospf cost /)' "$OLD_FRR" | cmp -s - "$BASEF" && cp "$OLD_FRR" "$BASEF"
 		fi
 	fi
 fi
@@ -195,6 +226,7 @@ FILES=(
 	"/etc/frr/frr.conf|frr.conf|0640|frr:frr"
 )
 [ -z "$NODE_LOOPBACK" ] || FILES+=("$NETD/10-dummy-node.netdev|dummy-node.netdev|0644" "$NETD/10-dummy-node.network|dummy-node.network|0644")
+for ((i = 0; i < ${#SWU_IFS[@]}; i++)); do FILES+=("$NETD/10-swu$i.netdev|swu$i.netdev|0644" "$NETD/10-swu$i.network|swu$i.network|0644"); done
 [ -z "$TRANSIT_MTU" ] || FILES+=("$NETD/20-$T.network.d/40-mtu.conf|transit-mtu.conf|0644")
 
 if [ "$DRY" = 1 ]; then
@@ -230,7 +262,7 @@ if [ "$net_changed" = 1 ]; then
 	fi
 	[ -z "$TRANSIT_MTU" ] || ip link set dev "$T" mtu "$TRANSIT_MTU"
 	networkctl reload
-	networkctl reconfigure "$T" svc0 ${NODE_LOOPBACK:+dummy-node} >/dev/null 2>&1 || true
+	networkctl reconfigure "$T" svc0 ${NODE_LOOPBACK:+dummy-node} ${SWU_IFS[@]+"${SWU_IFS[@]}"} >/dev/null 2>&1 || true
 fi
 if [ "$frr_changed" = 1 ]; then
 	vtysh -C -f /etc/frr/frr.conf >/dev/null || die "/etc/frr/frr.conf does not parse (the file is written; FRR was not restarted)"

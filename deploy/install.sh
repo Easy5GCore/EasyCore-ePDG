@@ -102,6 +102,11 @@ render() { # render <template> <out>
 }
 render "$D/compose.yml.in" "$ST/compose.yml"
 render "$D/epdg.yaml.in" "$ST/epdg/epdg.yaml"
+# SWU_BUCKETS (EasyCore, deploy/README.md "Dual-active (buckets)"): IKE listens on every SWu address, each with IP_FREEBIND, so an
+# address that is not on this host yet is served the moment it arrives. Active-standby gets it too (only EPDG_IP is ever local).
+if [ -n "$SWU_BUCKETS" ]; then
+	sed -i "s|^  listen_addr: .*|&\n  listen_addrs: \"$SWU_BUCKETS\"|" "$ST/epdg/epdg.yaml"
+fi
 render "$D/aaa.config.in" "$ST/aaa/aaa.config"
 # The owner's changes to the ePDG's and the AAA's own settings (EasyManager, ePDG, Configuration) are kept apart from
 # the templates, in these two files, and merged into the rendered ones on every render.
