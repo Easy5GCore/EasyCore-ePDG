@@ -5,6 +5,12 @@
 
 PROG=$(basename "$0")
 PREFIX=${PREFIX:-/opt/epdg}
+# ha_tag_ok TAG: an EasyCore-HA tag the pin may name: a release vX.Y.Z or a semver pre-release vX.Y.Z-<label>
+# (letters, digits, dots and dashes, e.g. v0.6.0-aa.1). Anything else (empty, a branch, a commit) is refused.
+ha_tag_ok() {
+	[[ $1 =~ ^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z]+([.-][0-9A-Za-z]+)*)?$ ]]
+}
+
 die() { echo "$PROG: $*" >&2; exit 1; }
 say() { echo "== $*"; }
 

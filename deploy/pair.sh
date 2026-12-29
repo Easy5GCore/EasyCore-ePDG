@@ -176,7 +176,7 @@ wg_public() { # the public key of $WGKEY: DER-wrap the raw private key and let o
 cmd_controller() {
 	local tag commit repo goimg out
 	tag=$(pin EASYCORE_HA_TAG) commit=$(pin EASYCORE_HA_COMMIT) repo=$(pin EASYCORE_HA_REPO) goimg=$(pin GO_IMAGE)
-	[[ $tag =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]] || die "deploy/pair.pin names no EASYCORE_HA_TAG"
+	ha_tag_ok "$tag" || die "deploy/pair.pin names no EASYCORE_HA_TAG (a release tag vX.Y.Z, or a pre-release vX.Y.Z-<label>)"
 	[[ $commit =~ ^[0-9a-f]{40}$ ]] || die "deploy/pair.pin names no EASYCORE_HA_COMMIT"
 	out=$STATE/easycore-ha-$tag
 	if [ "$DRY" = 1 ]; then
