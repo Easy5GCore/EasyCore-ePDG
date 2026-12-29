@@ -133,13 +133,12 @@ node_vars() {
 #   EPDG_MODE      active-standby (the default, also when empty) or dual-active
 #   BUCKETS        the bucket addresses, in order; BUCKETS[0] is EPDG_IP
 #   BUCKET_PREF    the preferred node (a or b) of each bucket
-#   COMPOSE_HA     the controller's compose override in $PREFIX: compose.ha.yml, or compose.aa.yml in dual-active
 # SWU_BUCKETS in active-standby only widens the ePDG's IKE sockets (ikev2.listen_addrs); the mode decides the rest.
 mode_vars() {
 	local a b n i seen=' '
 	[ -n "$EPDG_MODE" ] || EPDG_MODE=active-standby
 	case $EPDG_MODE in active-standby | dual-active) ;; *) die "EPDG_MODE must be active-standby or dual-active: '$EPDG_MODE'" ;; esac
-	BUCKETS=() BUCKET_PREF=() COMPOSE_HA=compose.ha.yml HOLD_DOWN_MIN=10
+	BUCKETS=() BUCKET_PREF=() HOLD_DOWN_MIN=10
 	balance_checks
 	if [ -n "$SWU_BUCKETS" ]; then
 		read -r -a BUCKETS <<<"$SWU_BUCKETS"
@@ -170,7 +169,6 @@ mode_vars() {
 		[ -n "$NODE_ID" ] || die "EPDG_MODE=dual-active is for a pair node (NODE_ID set)"
 		[ "$S2B_SOURCE" = node ] || die "EPDG_MODE=dual-active needs S2B_SOURCE=node: both nodes serve, each is its own GTP peer of the core"
 		[ "$SWM_IDENTITY" = node ] || die "EPDG_MODE=dual-active needs SWM_IDENTITY=node: both nodes serve, each is its own Diameter peer of the AAA"
-		COMPOSE_HA=compose.aa.yml
 		# EPDG_IP is bucket 0: not local on the node that does not hold it, so nothing binds it but the IKE sockets (IP_FREEBIND).
 		# SWm leaves from this node's own address, the GTP hold sockets (no IP_FREEBIND) are off, and so is the transitional
 		# admin listener on the service address. This file then differs per node: it is not synced (pair.sh epdg.yaml sync.trees)
@@ -362,7 +360,8 @@ gen_default_env() { # /etc/default/easycore-epdg, read by EasyCore-HA's epdg-aaa
 # the standby by the file sync (list it under sync.paths). Written by deploy/install.sh --ha.
 EPDG_PROJECT=${PROJECT:-epdg}
 EPDG_COMPOSE=$PREFIX/compose.yml
-EPDG_COMPOSE_HA=$PREFIX/${COMPOSE_HA:-compose.ha.yml}
+EPDG_COMPOSE_HA=$PREFIX/compose.ha.yml
+EPDG_COMPOSE_AA=$PREFIX/compose.aa.yml
 EOF
 }
 

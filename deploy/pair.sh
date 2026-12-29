@@ -421,10 +421,9 @@ cmd_render() {
 	local tag dist
 	tag=$(pin EASYCORE_HA_TAG)
 	dist=${DIST:-$STATE/easycore-ha-$tag}
+	[ -f "$dist/compose.ha.yml" ] || die "no $dist/compose.ha.yml: run 'pair.sh controller' first (or --dist DIR)"
 	if [ "$EPDG_MODE" = dual-active ]; then
-		[ -f "$dist/$COMPOSE_HA" ] || die "no $dist/$COMPOSE_HA: EPDG_MODE=dual-active needs the controller's dual-active packaging ($COMPOSE_HA, epdg-serve.service). Run 'pair.sh controller' with a deploy/pair.pin that has it (or --dist DIR)"
-	else
-		[ -f "$dist/compose.ha.yml" ] || die "no $dist/compose.ha.yml: run 'pair.sh controller' first (or --dist DIR)"
+		[ -f "$dist/compose.aa.yml" ] || die "no $dist/compose.aa.yml: EPDG_MODE=dual-active needs the controller's dual-active packaging (compose.aa.yml, epdg-serve.service). Run 'pair.sh controller' with a deploy/pair.pin that has it (or --dist DIR)"
 	fi
 	ST=$(mktemp -d)
 	trap 'rm -rf -- "$ST"' EXIT
@@ -432,14 +431,16 @@ cmd_render() {
 	gen_ha0_network >"$ST/ha0.network"
 	if [ "$EPDG_MODE" = dual-active ]; then gen_epdg_yaml_aa >"$ST/epdg.yaml"; else gen_epdg_yaml >"$ST/epdg.yaml"; fi
 	gen_default_env >"$ST/easycore-epdg.default"
-	cp "$dist/$COMPOSE_HA" "$ST/$COMPOSE_HA"
+	cp "$dist/compose.ha.yml" "$ST/compose.ha.yml"
+	[ ! -f "$dist/compose.aa.yml" ] || cp "$dist/compose.aa.yml" "$ST/compose.aa.yml"
 	FILES=(
 		"$NETD/05-epdg-ha0.netdev|ha0.netdev|0644"
 		"$NETD/05-epdg-ha0.network|ha0.network|0644"
 		"$HAD/epdg.yaml|epdg.yaml|0644"
 		"/etc/default/easycore-epdg|easycore-epdg.default|0644"
-		"$PREFIX/$COMPOSE_HA|$COMPOSE_HA|0644"
+		"$PREFIX/compose.ha.yml|compose.ha.yml|0644"
 	)
+	[ ! -f "$ST/compose.aa.yml" ] || FILES+=("$PREFIX/compose.aa.yml|compose.aa.yml|0644")
 	if [ "$DRY" = 1 ]; then
 		if [ -n "$OUT" ]; then out_files "$OUT"; say "rendered into $OUT"; return 0; fi
 		if [ "$PRINT" = 1 ]; then print_files; return 0; fi

@@ -467,6 +467,7 @@ func TestModeSwitchToDualActiveOnTheStandby(t *testing.T) {
 	e.pairSite(t)
 	e.run.answer["easycore-ha status -json"] = `{"role":"standby"}`
 	e.run.answer["systemctl show -p LoadState --value epdg-serve.service"] = "loaded\n"
+	e.run.answer["easycore-ha version"] = "easycore-ha v0.6.0-aa.2\n"
 	in := map[string]any{"mode": "dual-active", "confirm": true, "values": map[string]string{"S2B_SOURCE": "node", "SWM_IDENTITY": "node", "SWU_BUCKETS": "203.0.113.10 203.0.113.14 203.0.113.15 203.0.113.16"}}
 	if c, _ := e.do(t, "POST", "/api/v1/ha/mode", tok, map[string]any{"mode": "dual-active"}); c != 422 {
 		t.Fatalf("no confirm: %d", c)
@@ -509,20 +510,27 @@ func TestModeSwitchToDualActiveOnTheStandby(t *testing.T) {
 	}
 }
 
-func TestModeSwitchOnTheActiveNodeLeavesItsControllerForAfterMakeActive(t *testing.T) {
+func TestModeSwitchRefusesOnTheActiveNodeBothWays(t *testing.T) {
 	e := newEnv(t)
 	tok := e.claim(t)
-	e.pairSite(t, dualSite[:3]...)
+	e.pairSite(t, dualSite...)
 	e.run.answer["easycore-ha status -json"] = `{"role":"active"}`
 	e.run.answer["systemctl show -p LoadState --value epdg-serve.service"] = "loaded\n"
-	c, body := e.do(t, "POST", "/api/v1/ha/mode", tok, map[string]any{"mode": "dual-active", "confirm": true, "values": map[string]string{"SWU_BUCKETS": "203.0.113.10 203.0.113.14"}})
-	var a struct {
-		JobID string `json:"job_id"`
+	e.run.answer["easycore-ha version"] = "easycore-ha v0.6.0-aa.2\n"
+	for _, mode := range []string{"active-standby", "dual-active"} {
+		c, body := e.do(t, "POST", "/api/v1/ha/mode", tok, map[string]any{"mode": mode, "confirm": true})
+		var a struct {
+			JobID string `json:"job_id"`
+		}
+		_ = json.Unmarshal(body, &a)
+		j := waitJob(t, e, tok, a.JobID)
+		if c != 202 || j.State != JobFailed || !strings.Contains(j.Error, "Make Active") || e.run.ran("buckets retire") || e.run.ran("systemctl restart easycore-ha.service") {
+			t.Fatalf("%s: %d %s %s", mode, c, j.State, j.Error)
+		}
 	}
-	_ = json.Unmarshal(body, &a)
-	j := waitJob(t, e, tok, a.JobID)
-	if c != 202 || j.State != JobDone || e.run.ran("systemctl restart easycore-ha.service") || j.Result["controller_restart_pending"] != true {
-		t.Fatalf("%d %s %s %v", c, j.State, j.Error, j.Result)
+	site, _ := e.s.readSite()
+	if site["EPDG_MODE"] != "dual-active" {
+		t.Fatalf("a refused switch changed the site: %v", site)
 	}
 }
 
@@ -531,8 +539,10 @@ func TestModeSwitchRefusesWithoutDualActiveSupportAndHoldsBackBucketHolders(t *t
 	tok := e.claim(t)
 	e.pairSite(t, dualSite...)
 	e.run.answer["easycore-ha status -json"] = `{"role":"standby"}`
+	e.run.answer["easycore-ha buckets retire -json"] = `{"accepted":true,"reason":"retired"}`
 	// back to active-standby while this node holds buckets: refused, with the way out
 	e.run.answer["easycore-ha buckets -json"] = bucketsJSON
+	e.run.answer["easycore-ha version"] = "easycore-ha v0.6.0-aa.2\n"
 	run := func(in map[string]any) Job {
 		c, b := e.do(t, "POST", "/api/v1/ha/mode", tok, in)
 		if c != 202 {
@@ -544,26 +554,59 @@ func TestModeSwitchRefusesWithoutDualActiveSupportAndHoldsBackBucketHolders(t *t
 		_ = json.Unmarshal(b, &a)
 		return waitJob(t, e, tok, a.JobID)
 	}
-	if j := run(map[string]any{"mode": "active-standby", "confirm": true}); j.State != JobFailed || !strings.Contains(j.Error, "drain") {
+	if j := run(map[string]any{"mode": "active-standby", "confirm": true}); j.State != JobFailed || !strings.Contains(j.Error, "drain") || e.run.ran("buckets retire") {
 		t.Fatalf("holder: %s %s", j.State, j.Error)
 	}
 	site, _ := e.s.readSite()
 	if site["EPDG_MODE"] != "dual-active" {
 		t.Fatalf("the refused switch changed the site: %v", site)
 	}
-	// a node that holds nothing may go back
+	// retire refused (calls): the site stays dual-active and nothing is rendered or restarted
 	e.run.answer["easycore-ha buckets -json"] = strings.ReplaceAll(bucketsJSON, `"holder":"a"`, `"holder":"b"`)
+	e.run.answer["easycore-ha buckets retire -json"] = `{"accepted":false,"reason":"calls on 203.0.113.14"}`
+	if j := run(map[string]any{"mode": "active-standby", "confirm": true}); j.State != JobFailed || !strings.Contains(j.Error, "calls on 203.0.113.14") || e.run.ran("systemctl restart easycore-ha.service") {
+		t.Fatalf("retire refused: %s %s", j.State, j.Error)
+	}
+	if site, _ = e.s.readSite(); site["EPDG_MODE"] != "dual-active" {
+		t.Fatalf("site: %v", site)
+	}
+	// a node that holds nothing may go back: retire first, then site, render, restart
+	e.run.answer["easycore-ha buckets retire -json"] = `{"accepted":true,"reason":"retired"}`
 	if j := run(map[string]any{"mode": "active-standby", "confirm": true}); j.State != JobDone {
 		t.Fatalf("empty node: %s %s %v", j.State, j.Error, j.Log)
 	}
-	site, _ = e.s.readSite()
-	if site["EPDG_MODE"] != "active-standby" {
+	if site, _ = e.s.readSite(); site["EPDG_MODE"] != "active-standby" {
 		t.Fatalf("site: %v", site)
 	}
-	// dual-active on a controller without epdg-serve.service
-	e.run.answer["systemctl show -p LoadState --value epdg-serve.service"] = "not-found\n"
-	if j := run(map[string]any{"mode": "dual-active", "confirm": true}); j.State != JobFailed || !strings.Contains(j.Error, "no dual-active support") {
-		t.Fatalf("no support: %s %s", j.State, j.Error)
+	if !e.run.ran("easycore-ha buckets retire -json") || e.run.ran("buckets retire -json -force") {
+		t.Fatal("retire not run, or forced without force")
+	}
+}
+
+func TestModeSwitchForceRetiresWithForce(t *testing.T) {
+	e := newEnv(t)
+	tok := e.claim(t)
+	e.pairSite(t, dualSite...)
+	e.run.answer["easycore-ha status -json"] = `{"role":"standby"}`
+	e.run.answer["easycore-ha buckets -json"] = bucketsJSON
+	e.run.answer["easycore-ha buckets retire -json -force"] = `{"accepted":true,"reason":"retired"}`
+	c, b := e.do(t, "POST", "/api/v1/ha/mode", tok, map[string]any{"mode": "active-standby", "confirm": true, "force": true})
+	var a struct {
+		JobID string `json:"job_id"`
+	}
+	_ = json.Unmarshal(b, &a)
+	j := waitJob(t, e, tok, a.JobID)
+	if c != 202 || j.State != JobDone || !e.run.ran("easycore-ha buckets retire -json -force") || !e.run.ran("systemctl restart easycore-ha.service") {
+		t.Fatalf("%d %s %s %v", c, j.State, j.Error, j.Log)
+	}
+}
+
+func TestHAVersionAtLeastAA2(t *testing.T) {
+	for v, want := range map[string]bool{"easycore-ha v0.6.0-aa.2\n": true, "easycore-ha v0.6.0-aa.10": true, "v0.6.0": true, "easycore-ha v0.6.1": true, "v1.0.0": true,
+		"easycore-ha v0.6.0-aa.1": false, "easycore-ha v0.5.7": false, "": false, "garbage": false, "v0.6.0-rc.1": false, "v0.6.0-aa.2+dirty": true} {
+		if got := haVersionAtLeastAA2(v); got != want {
+			t.Errorf("%q: %v", v, got)
+		}
 	}
 }
 

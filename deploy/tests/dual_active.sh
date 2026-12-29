@@ -119,9 +119,10 @@ has "$y" "epdg-main.service" && fail "dual-active names epdg-main.service"
 n=$(grep -c '"udp 203.0.113.[0-9]*:\(500\|4500\)"' <<<"$y")
 [ "$n" = 8 ] || fail "500/4500 listeners: $n, want 8"
 env=$(file_of /etc/default/easycore-epdg <<<"$out")
-has "$env" "EPDG_COMPOSE_HA=/opt/epdg/compose.aa.yml" || fail "EPDG_COMPOSE_HA: $env"
+has "$env" "EPDG_COMPOSE_HA=/opt/epdg/compose.ha.yml" || fail "EPDG_COMPOSE_HA: $env"
+has "$env" "EPDG_COMPOSE_AA=/opt/epdg/compose.aa.yml" || fail "EPDG_COMPOSE_AA: $env"
 has "$out" "### /opt/epdg/compose.aa.yml" || fail "compose.aa.yml is not rendered"
-has "$out" "### /opt/epdg/compose.ha.yml" && fail "compose.ha.yml is rendered in dual-active"
+has "$out" "### /opt/epdg/compose.ha.yml" || fail "compose.ha.yml is not rendered in dual-active (both overrides are installed)"
 # node B renders the same controller file (it is synced)
 B=$(with "${AA[@]}" NODE_ID=b NODE_LOOPBACK=203.0.113.13 PEER_LOOPBACK=203.0.113.12)
 yb=$(file_of /etc/epdg/ha/epdg.yaml <<<"$(pair "$B")")
@@ -169,6 +170,7 @@ ik() { "$D/install.sh" --site "$1" --ha --print 2>&1 | awk '/^### .*\/epdg\/epdg
 no_dist=$T/empty
 mkdir -p "$no_dist"
 refused "dual-active without compose.aa.yml in the controller dist" "$DUAL" "$no_dist"
+refused "dual-active with only compose.ha.yml in the dist" "$DUAL" "$T/dist-as"
 refused "an unknown mode" "$(with EPDG_MODE=active-active)"
 refused "dual-active without buckets" "$(with EPDG_MODE=dual-active S2B_SOURCE=node SWM_IDENTITY=node)"
 refused "dual-active with S2B_SOURCE=service" "$(with "${AA[@]}" S2B_SOURCE=service)"

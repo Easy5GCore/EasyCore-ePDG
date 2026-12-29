@@ -73,5 +73,6 @@ wait: 60s
 EPDG_PROJECT=epdg
 EPDG_COMPOSE=/opt/epdg/compose.yml
 EPDG_COMPOSE_HA=/opt/epdg/compose.ha.yml
+EPDG_COMPOSE_AA=/opt/epdg/compose.aa.yml
 ### /opt/epdg/compose.ha.yml
 # compose.ha.yml of the controller dist

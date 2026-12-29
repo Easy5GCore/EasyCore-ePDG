@@ -179,7 +179,7 @@ the same either way.
    key and prints its public key). Each node's public key goes into the other node's site file as `PEER_WG_PUBLIC_KEY`. A
    WireGuard key is never shared, and the public keys are not secret.
 5. **Both: the controller.** `sudo deploy/pair.sh controller` builds `easycore-ha` at the tag and commit named in
-   `deploy/pair.pin` (v0.6.0-aa.1), inside a `golang` container with host networking (Docker runs without iptables rules
+   `deploy/pair.pin` (v0.6.0-aa.2), inside a `golang` container with host networking (Docker runs without iptables rules
    here), and installs the binary to `/usr/local/bin` and the units to `/etc/systemd/system`. The build refuses a tag that
    does not point at the pinned commit. To upgrade the controller, change the pin, commit, and run this again on each
    node (restart `easycore-ha` on the standby first).
@@ -248,7 +248,7 @@ Make Active still moves only that role.
 
 | Site key | Default | What the kit renders |
 | --- | --- | --- |
-| `EPDG_MODE` | `active-standby` | `dual-active`: the controller's `/etc/epdg/ha/epdg.yaml` gets `mode: dual-active` and a `buckets` section (the addresses with their preferred node, the `epdg-serve.service` listeners on every bucket, UDP 500 and 4500, the node loopback on 2123 and 2152, the Wi-Fi routes without `src`); `EPDG_COMPOSE_HA` is `/opt/epdg/compose.aa.yml` (from the controller's packaging); `network.sh` makes the dummy links `swu0`..`swu<K-1>` with their passive OSPF stanzas. Needs `S2B_SOURCE=node`, `SWM_IDENTITY=node`, `SWU_BUCKETS` and a pair |
+| `EPDG_MODE` | `active-standby` | `dual-active`: the controller's `/etc/epdg/ha/epdg.yaml` gets `mode: dual-active` and a `buckets` section (the addresses with their preferred node, the `epdg-serve.service` listeners on every bucket, UDP 500 and 4500, the node loopback on 2123 and 2152, the Wi-Fi routes without `src`); `/etc/default/easycore-epdg` names both overrides in either mode (`EPDG_COMPOSE_HA=/opt/epdg/compose.ha.yml`, `EPDG_COMPOSE_AA=/opt/epdg/compose.aa.yml`, both installed from the controller's packaging; the file sync copies it to a peer that may run the other mode); `network.sh` makes the dummy links `swu0`..`swu<K-1>` with their passive OSPF stanzas. Needs `S2B_SOURCE=node`, `SWM_IDENTITY=node`, `SWU_BUCKETS` and a pair |
 | `SWU_BUCKETS` | (empty) | The bucket addresses. Set (in either mode), the ePDG's `ikev2.listen_addrs` lists them: IKE listens on every one |
 | `SWU_PREFERRED` | `a b a b ...` | The node that takes each bucket by default, one of `a` or `b` per bucket |
 
@@ -310,32 +310,38 @@ and `easycore-ha bucket ... -json`, unchanged):
 refused while calls are up on them, unless `"force": true`), upgrades as usual, and undrains; a failed upgrade leaves the node
 drained (undrain it by hand once it is fixed). The control role's rules are unchanged (active first, Make Active, then the other).
 
-**Switching a live pair to dual-active** (a quiet moment; both nodes run a kit and a controller with dual-active support,
-`deploy/pair.pin` raised and `pair.sh controller` run on both; the core's plan not yet changed). EasyManager runs it as a
-job; each step is one call on one node, and each is safe to repeat:
+**Switching a live pair to dual-active** (a quiet moment; both nodes run a kit and a controller of v0.6.0-aa.2 or newer,
+`deploy/pair.pin` raised and `pair.sh controller` run on both; the core's plan not yet changed). The two modes interoperate: the
+HA identity covers the same addresses in both ({`AAA_IP`, `EPDG_IP` (bucket 0), extras}), so a dual-active node pairs with an
+active-standby one and Make Active works between them; the heartbeat carries the mode (`peer.mode`, a `pair-mode` warning while they
+differ). EasyManager runs it as a job; every mode change is `POST /api/v1/ha/mode` on the **control standby only** (this call is
+refused on the active node, in both directions: Make Active to the peer first). Each call renders (`network.sh --ha`,
+`install.sh --ha`, `pair.sh render`, which also settles the units) and then restarts the controller. S is the control standby,
+X its active node:
 
-1. **The control standby.** `POST /api/v1/ha/mode {"mode":"dual-active","confirm":true,"values":{"S2B_SOURCE":"node","SWM_IDENTITY":"node","SWU_BUCKETS":"..."}}`
-   (the values only if the site file lacks them). The node renders (`network.sh --ha`, `install.sh --ha`, `pair.sh render`; nothing is
-   started) and restarts its controller, which starts `epdg-serve` and adopts the buckets it prefers that have no holder.
-   Bucket 0 stays with the old active node. Check `GET /api/v1/buckets` on it: its serving is ready.
-2. **Make Active** to that node (`POST /api/v1/ha/switchover` on the old active). The old active releases the AAA and the
-   old single-serving state; the new control node takes `AAA_IP` and `epdg-aaa`, and its bucket manager adopts every bucket
-   that has no holder.
-3. **The old node** (now the control standby): the same `POST /api/v1/ha/mode`. Its controller serves and gets its
-   preferred buckets by hand-back after the hold-down (10 minutes), or at once with `POST /api/v1/buckets/handback`. The node
-   that was active when this started has its controller restarted only after step 2 (`controller_restart_pending` in the
-   job result; `POST /api/v1/ha/restart-controller` then).
-4. **The core.** In the packet core's plan set `ims.epdg_swu` to the bucket addresses and deploy: DNS now answers every one.
+1. **S to dual-active.** `POST /api/v1/ha/mode {"mode":"dual-active","confirm":true,"values":{"S2B_SOURCE":"node","SWM_IDENTITY":"node","SWU_BUCKETS":"..."}}`
+   (the values only if the site file lacks them). Check `GET /api/v1/buckets` on S: serving ready, `peer_mode` active-standby,
+   `bucket0_follows_control` true, bucket 0 not held by S.
+2. **Make Active** from X to S (`POST /api/v1/ha/switchover` on X, once X shows its peer standby, eligible, caught up and
+   `identity_ok`). S is then active and holds bucket 0 (`EPDG_IP`); X is standby.
+3. **X to dual-active:** the same `POST /api/v1/ha/mode` on X (about 35 s after step 2, once S holds every bucket). Check both
+   nodes: `peer_mode` dual-active, `bucket0_follows_control` false.
+4. `POST /api/v1/buckets/handback`: the preferred split (or after the hold-down).
+5. **The core.** In the packet core's plan set `ims.epdg_swu` to the bucket addresses and deploy: DNS now answers every one.
 
-**Rollback** to active-standby:
+**Rollback** to active-standby (X the control role's active node, S its standby):
 
 1. Core: empty `ims.epdg_swu` and deploy; wait the DNS TTL and the phones' cache.
-2. Collapse onto the control node: `POST /api/v1/buckets/drain {"node":"<the other node>"}`; every bucket is then on the
-   control node.
-3. The control standby: `POST /api/v1/ha/mode {"mode":"active-standby","confirm":true}` (it holds no bucket; a node that
-   still holds one refuses, `force` overrides). It renders active-standby and restarts its controller.
-4. Make Active to that node.
-5. The other node: the same `POST /api/v1/ha/mode` with `active-standby`.
+2. `POST /api/v1/buckets/drain {"node":"<S>"}`: S holds nothing, X holds every bucket.
+3. On S: `POST /api/v1/ha/mode {"mode":"active-standby","confirm":true}`. It first runs `easycore-ha buckets retire -json` (the
+   node releases its buckets, stops serving, removes the guard table and the bucket routes; refused with calls on them unless
+   `force`; refused on the active node), then writes the site, renders, settles the units and restarts the controller. A node
+   that still holds a bucket refuses before that unless `force`.
+4. Make Active from X to S.
+5. On X (now standby): the same call with `"force": true` (`buckets retire -force`).
+
+A rollback of a failed switch is the reverse order; a dual-active render is undone with a forced active-standby render on a
+standby. While the pair is mixed, the dual-active node serves `EPDG_IP` only while its serving ePDG is up.
 
 `compose.aa.yml` stays on the node after a rollback; it is not read in active-standby. A hand edit of any rendered file
 here (`compose.aa.yml`, `10-swu<i>.network`, the controller's `epdg.yaml`) is kept like every other: a re-render writes the

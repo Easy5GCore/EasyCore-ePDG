@@ -371,20 +371,43 @@ func (s *Server) doMode(ctx context.Context, jc *JobCtx, in modeIn, cur map[stri
 	role, _ := st["role"].(string)
 	// 1. preflight
 	jc.Logf("== preflight (this node %s, role %q, mode %s -> %s)", node, role, from, in.Mode)
+	if role == "active" {
+		return errors.New("this node is the control role's active node: Make Active to the peer first (POST /api/v1/ha/switchover), then switch the mode on the standby")
+	}
 	if in.Mode == "dual-active" {
 		if o, _ := s.sh(ctx, "systemctl", "show", "-p", "LoadState", "--value", "epdg-serve.service"); strings.TrimSpace(o) != "loaded" {
 			return errors.New("this node's controller has no dual-active support (epdg-serve.service is not installed): raise deploy/pair.pin and run pair.sh controller first (POST /api/v1/ha/controller)")
 		}
+		v, _ := s.sh(ctx, "easycore-ha", "version")
+		if !haVersionAtLeastAA2(v) {
+			return fmt.Errorf("dual-active needs EasyCore-HA v0.6.0-aa.2 or newer (installed: %q): raise deploy/pair.pin and run pair.sh controller first", strings.TrimSpace(v))
+		}
 	}
-	if in.Mode == "active-standby" && from == "dual-active" && havest && !in.Force {
+	leaving := from == "dual-active" && in.Mode == "active-standby"
+	if leaving && havest && !in.Force {
 		if b, err := s.bucketsView(ctx); err == nil {
-			held, peerHeld := heldBy(b, node)
-			if role != "active" && held > 0 {
+			if held, _ := heldBy(b, node); held > 0 {
 				return fmt.Errorf("this node holds %d bucket(s): drain it first (POST /api/v1/buckets/drain {\"node\":%q}), then switch", held, node)
 			}
-			if role == "active" && peerHeld > 0 {
-				return fmt.Errorf("the other node holds %d bucket(s): move them here first (POST /api/v1/buckets/drain on the other node)", peerHeld)
+		}
+	}
+	// the node leaves dual-active: it lets go of its buckets, stops serving and removes the guard before the site changes
+	if leaving {
+		args := []string{"buckets", "retire", "-json"}
+		if in.Force {
+			args = append(args, "-force")
+		}
+		jc.Logf("== easycore-ha %s", strings.Join(args, " "))
+		m, res, err := s.ctl(ctx, 90*time.Second, jc, args...)
+		if acc, _ := m["accepted"].(bool); !acc {
+			reason, _ := m["reason"].(string)
+			if reason == "" {
+				reason = tail(res.Output, 2)
 			}
+			if err != nil && reason == "" {
+				reason = err.Error()
+			}
+			return fmt.Errorf("buckets retire refused: %s", reason)
 		}
 	}
 	// 2. the site file
@@ -407,21 +430,56 @@ func (s *Server) doMode(ctx context.Context, jc *JobCtx, in modeIn, cur map[stri
 	if err := s.doApply(ctx, jc, raw, prev, true, net, true, false, false, nil); err != nil {
 		return err
 	}
-	// 4. the controller reads its new file
-	restart := in.RestartController == nil || *in.RestartController
-	switch {
-	case !restart:
-		jc.Logf("the controller is not restarted here: POST /api/v1/ha/restart-controller does it (a standby only)")
-	case role == "active":
-		jc.Logf("this node is the active one: its controller is restarted after Make Active (POST /api/v1/ha/restart-controller on this node then)")
-		jc.SetResult("controller_restart_pending", true)
-	default:
-		if err := s.step(ctx, jc, "restart easycore-ha.service (it reads its new file at start)", Cmd{Name: "systemctl", Args: []string{"restart", "easycore-ha.service"}}); err != nil {
-			return err
-		}
+	// 4. the controller reads its new file (render has settled the units)
+	if in.RestartController != nil && !*in.RestartController {
+		jc.Logf("the controller is not restarted here: POST /api/v1/ha/restart-controller does it")
+	} else if err := s.step(ctx, jc, "restart easycore-ha.service (it reads its new file at start)", Cmd{Name: "systemctl", Args: []string{"restart", "easycore-ha.service"}}); err != nil {
+		return err
 	}
 	jc.SetResult("mode", in.Mode)
 	return nil
+}
+
+// haVersionAtLeastAA2 reports whether an `easycore-ha version` answer names v0.6.0-aa.2 or newer.
+func haVersionAtLeastAA2(out string) bool {
+	var v string
+	for _, f := range strings.Fields(out) {
+		if strings.HasPrefix(f, "v") && len(f) > 1 && f[1] >= '0' && f[1] <= '9' {
+			v = f[1:]
+			break
+		}
+	}
+	if v == "" {
+		return false
+	}
+	v, _, _ = strings.Cut(v, "+")
+	core, pre, _ := strings.Cut(v, "-")
+	p := strings.Split(core, ".")
+	if len(p) != 3 {
+		return false
+	}
+	var n [3]int
+	for i := range p {
+		x, err := strconv.Atoi(p[i])
+		if err != nil {
+			return false
+		}
+		n[i] = x
+	}
+	switch {
+	case n[0] > 0 || n[1] > 6 || (n[1] == 6 && n[2] > 0):
+		return true
+	case n[1] != 6:
+		return false
+	}
+	if pre == "" {
+		return true
+	}
+	if rest, ok := strings.CutPrefix(pre, "aa."); ok {
+		x, err := strconv.Atoi(rest)
+		return err == nil && x >= 2
+	}
+	return false
 }
 
 // heldBy counts the buckets of a `buckets -json` answer held by node, and by the other node.
