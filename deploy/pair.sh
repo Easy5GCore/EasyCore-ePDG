@@ -231,6 +231,9 @@ cmd_controller() {
 	done
 	put_all
 	systemctl daemon-reload
+	# An older unit left a stopped ePDG "failed" (docker compose up exits 130 when its container stops); clear that
+	# state so a standby's health checks pass. reset-failed changes nothing on a running or inactive unit.
+	systemctl reset-failed epdg-main.service epdg-aaa.service >/dev/null 2>&1 || true
 	say "controller $tag installed; easycore-ha was not started or enabled"
 	[ "${NEWBIN:-0}" = 0 ] || echo "A running easycore-ha keeps the old binary until it is restarted: restart it on the standby first, then switch over and restart the other."
 	echo "Next: deploy/pair.sh render"
