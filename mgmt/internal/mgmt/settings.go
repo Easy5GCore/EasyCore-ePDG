@@ -784,8 +784,13 @@ func (s *Server) restartActive(ctx context.Context, jc *JobCtx, ha bool, what []
 		return nil
 	}
 	if contains(what, "epdg") && s.siteVal("EPDG_MODE") == "dual-active" {
-		// dual-active: the ePDG serves on both nodes, so a restart is the controller's drained restart of both, one after the other
-		if err := s.serveRestart(ctx, jc, "both", false); err != nil {
+		// dual-active: the ePDG serves on both nodes, and its epdg.yaml is per node (not synced), so the apply on each node
+		// restarts that node's daemon: the controller's drained restart (its buckets move to the peer, it restarts, they come back)
+		node := s.siteVal("NODE_ID")
+		if !okNode(node) {
+			return errors.New("dual-active needs NODE_ID")
+		}
+		if err := s.serveRestart(ctx, jc, node, false); err != nil {
 			return err
 		}
 		rest := []string{}

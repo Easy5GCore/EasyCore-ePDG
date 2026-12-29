@@ -287,6 +287,12 @@ func (s *Server) firewallBase() []oscfg.BaseRule {
 			tcp("ha file sync", false, "7845"),
 			tcp("ha role", false, "7846"),
 			tcp("ha image sync", false, "7847"))
+		if site["EPDG_MODE"] == "dual-active" {
+			// the bucket manager's peer channel: UDP 7847 between the two pair-link addresses only (the link rule above
+			// already accepts the pair link itself; this one names the two addresses)
+			base = append(base, oscfg.BaseRule{Rule: oscfg.Rule{Name: "ha bucket channel", Proto: "udp", Ports: []string{"7847"},
+				From: []string{site["LINK_IP"] + "/32", site["PEER_LINK_IP"] + "/32"}}})
+		}
 	}
 	return base
 }

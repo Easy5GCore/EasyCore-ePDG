@@ -325,6 +325,31 @@ out_files() { # --out DIR: every rendered file under DIR, at its target path
 	done
 }
 
+# settle_units: which ePDG unit may exist on this node, for the mode in the site file (after a real render, never --dry-run).
+# dual-active: epdg-serve.service is the serving unit and the bucket manager its only starter; epdg-main.service is disabled,
+# and stopped unless this node is the active one (a stop there would drop the service: Make Active moves the control role
+# first, and the old active's controller releases it). active-standby: epdg-main.service as before, epdg-serve.service
+# (when the controller installed it) disabled, and stopped unless this node is the active one.
+settle_units() {
+	[ "${DRY:-0}" = 0 ] || return 0
+	command -v systemctl >/dev/null || return 0
+	local role=''
+	if command -v easycore-ha >/dev/null; then
+		role=$(easycore-ha status -json 2>/dev/null | sed -n 's/^ *"role": *"\([a-z]*\)".*/\1/p' | head -n1) || true
+	fi
+	if [ "$EPDG_MODE" = dual-active ]; then
+		systemctl disable epdg-main.service epdg-serve.service >/dev/null 2>&1 || true
+		if [ "$role" != active ]; then
+			systemctl stop epdg-main.service >/dev/null 2>&1 || true
+		else
+			echo "note: this node is the active one: epdg-main.service keeps running until Make Active moves the control role; restart the controller on this node then" >&2
+		fi
+	elif [ -f /etc/systemd/system/epdg-serve.service ]; then
+		systemctl disable epdg-serve.service >/dev/null 2>&1 || true
+		[ "$role" = active ] || systemctl stop epdg-serve.service >/dev/null 2>&1 || true
+	fi
+}
+
 gen_default_env() { # /etc/default/easycore-epdg, read by EasyCore-HA's epdg-aaa.service and epdg-main.service
 	cat <<EOF
 # /etc/default/easycore-epdg: read by EasyCore-HA's epdg-aaa.service and epdg-main.service, and copied to

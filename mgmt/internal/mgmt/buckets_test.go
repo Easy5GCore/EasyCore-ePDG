@@ -19,6 +19,8 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/Easy5GCore/EasyCore-HA/oscfg"
 )
 
 // The fake easycore-ha answers the contract's CLI (section 4); the fake daemon answers section 5.
@@ -211,7 +213,7 @@ func TestEpdgRestartIsTheDrainedRestartInDualActiveAndTodaysInActiveStandby(t *t
 	}
 }
 
-func TestSettingsApplyRestartEpdgIsADrainedRestartOfBothNodesInDualActive(t *testing.T) {
+func TestSettingsApplyRestartEpdgIsADrainedRestartOfThisNodeInDualActive(t *testing.T) {
 	apply := func(e *env, tok string) Job {
 		t.Helper()
 		c, b := e.do(t, "POST", "/api/v1/settings/apply", tok, applyIn{Restart: []string{"epdg"}, ConfirmNetwork: boolp(false)})
@@ -230,7 +232,7 @@ func TestSettingsApplyRestartEpdgIsADrainedRestartOfBothNodesInDualActive(t *tes
 	e.pairSite(t, dualSite...)
 	e.run.answer["easycore-ha status -json"] = `{"role":"standby"}`
 	e.run.answer["easycore-ha serve restart"] = okAnswer
-	if j := apply(e, tok); j.State != JobDone || !e.run.ran("easycore-ha serve restart -node both -json") || e.run.ran("restart epdg-main.service") {
+	if j := apply(e, tok); j.State != JobDone || !e.run.ran("easycore-ha serve restart -node a -json") || e.ran("-node both") || e.run.ran("restart epdg-main.service") {
 		t.Fatalf("dual-active: %s %s %v", j.State, j.Error, j.Log)
 	}
 	// active-standby: unchanged (the active node's unit, nothing on the standby)
@@ -825,5 +827,25 @@ func TestTheFirewallBaseKeepsSWmOpenFromTheNodeLoopbacks(t *testing.T) {
 	}
 	if !open {
 		t.Error("TCP 3868 (SWm, the AAA's Diameter) is not open to every source in the base rules")
+	}
+	// the bucket manager's peer channel: UDP 7847, from the two pair-link addresses only, in dual-active only
+	chan7847 := func() *oscfg.BaseRule {
+		for _, r := range e.s.firewallBase() {
+			if r.Proto == "udp" && len(r.Ports) == 1 && r.Ports[0] == "7847" {
+				return &r
+			}
+		}
+		return nil
+	}
+	r := chan7847()
+	if r == nil || len(r.From) != 2 || r.From[0] != "203.0.113.1/32" || r.From[1] != "203.0.113.2/32" || r.Management {
+		t.Errorf("the peer channel rule: %+v", r)
+	}
+	e2 := newEnv(t)
+	e2.pairSite(t)
+	for _, b := range e2.s.firewallBase() {
+		if b.Proto == "udp" && len(b.Ports) == 1 && b.Ports[0] == "7847" {
+			t.Error("active-standby opens the bucket channel")
+		}
 	}
 }
