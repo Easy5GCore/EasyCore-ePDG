@@ -248,19 +248,26 @@ func (s *Server) SWuSAs(quiet time.Duration, rtpBps uint64) []SWuSA {
 	}
 	out := make([]SWuSA, 0, len(sas))
 	for _, sa := range sas {
-		sa.mu.Lock()
-		if sa.state == ikeStateDeleting {
+		var e SWuSA
+		if sa.mu.TryLock() {
+			if sa.state == ikeStateDeleting {
+				sa.mu.Unlock()
+				continue
+			}
+			e = SWuSA{SPII: sa.spiI, IMSI: sa.imsi, SessionID: sa.sessionID, ESPSPIs: [2]uint32{sa.localESPSPI, sa.peerESPSPI}}
+			e.Address = saAddress(sa)
 			sa.mu.Unlock()
-			continue
+			snap := e
+			sa.swuSnap.Store(&snap)
+		} else if p := sa.swuSnap.Load(); p != nil {
+			// Busy: an exchange holds sa.mu while it waits on the AAA (SWm) or the PGW (S2b), up to their timeouts.
+			// The status and the bucket counts must not wait for it (the lab, 2026-12-29: a slow AAA held
+			// /api/v1/status past the controller's 3 s and the node gave every bucket up): its last known state.
+			e = *p
+		} else {
+			// busy in its first exchange: the SPI and the address are fixed when the SA is made
+			e = SWuSA{SPII: sa.spiI, Address: saAddress(sa)}
 		}
-		e := SWuSA{SPII: sa.spiI, IMSI: sa.imsi, SessionID: sa.sessionID, ESPSPIs: [2]uint32{sa.localESPSPI, sa.peerESPSPI}}
-		switch {
-		case sa.lst != nil:
-			e.Address = sa.lst.addr.String()
-		case sa.localIP != nil:
-			e.Address = sa.localIP.String()
-		}
-		sa.mu.Unlock()
 		e.Call = s.hasCall(e.SessionID)
 		if s.media != nil {
 			var bps uint64
@@ -274,6 +281,18 @@ func (s *Server) SWuSAs(quiet time.Duration, rtpBps uint64) []SWuSA {
 		out = append(out, e)
 	}
 	return out
+}
+
+// saAddress is the SWu address of the SA: its listener's, else its local IP. Both are set when the SA is made and
+// never change, so they are read without sa.mu.
+func saAddress(sa *ikeSA) string {
+	switch {
+	case sa.lst != nil:
+		return sa.lst.addr.String()
+	case sa.localIP != nil:
+		return sa.localIP.String()
+	}
+	return ""
 }
 
 // SWuAddresses reports every listen address (in configuration order) with its counts.

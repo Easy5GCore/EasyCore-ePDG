@@ -22,6 +22,9 @@ const (
 type ikeSA struct {
 	mu sync.Mutex
 
+	// swuSnap is the SA's last SWuSAs entry (address, IMSI, session, ESP SPIs), read when mu is held by an exchange.
+	swuSnap atomic.Pointer[SWuSA]
+
 	// cap is the measurement data of this UE (own lock; see capture.go).
 	cap saCapture
 

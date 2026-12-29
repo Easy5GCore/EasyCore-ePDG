@@ -14,7 +14,7 @@ import (
 func TestBackoffGrowsCapsAndJitters(t *testing.T) {
 	lo := &backoff{rand: func(int64) int64 { return 0 }}
 	hi := &backoff{rand: func(n int64) int64 { return n - 1 }}
-	wantCur := []time.Duration{1, 2, 4, 8, 16, 30, 30, 30}
+	wantCur := []time.Duration{1, 2, 4, 5, 5, 5}
 	for i, c := range wantCur {
 		c *= time.Second
 		if got := lo.next(); got != c/2 {

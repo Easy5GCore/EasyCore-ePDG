@@ -15,9 +15,11 @@ func OriginStateID() uint32 { return originStateID }
 
 // The reconnect backoff: from backoffMin, doubling up to backoffMax, each wait drawn in [d/2, d] so a pair of
 // ePDGs (or many clients of one AAA) do not reconnect in lockstep. A connection that stays up backoffStable resets it.
+// backoffMax is short: the AAA address moves to the other node with the control role, and every second until the
+// ePDG reconnects is a second without authentications (the lab, 2026-12-29: 22 s after a failover at 30 s).
 const (
 	backoffMin    = time.Second
-	backoffMax    = 30 * time.Second
+	backoffMax    = 5 * time.Second
 	backoffStable = 30 * time.Second
 )
 

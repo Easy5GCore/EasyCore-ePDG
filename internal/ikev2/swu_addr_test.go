@@ -456,3 +456,34 @@ func TestReleaseAddressDeadline(t *testing.T) {
 		t.Fatalf("%d releases started with parallel 2", n)
 	}
 }
+
+// An exchange that waits on the AAA or the PGW holds sa.mu for up to their timeouts: the listing (the status, the
+// bucket counts, a release) does not wait for it and reports the SA's last known state.
+func TestSWuSAsDoesNotWaitForABusySA(t *testing.T) {
+	e := newAddrEnv(t)
+	srv := e.srv
+	srv.qciFn = func(string) bool { return false }
+	known := e.addSA(t, addrA, "001010000000001", 0x3001)
+	if got := srv.SWuSAs(30*time.Second, 8000); len(got) != 1 || got[0].IMSI != "001010000000001" {
+		t.Fatalf("before: %+v", got)
+	}
+	fresh := e.addSA(t, addrB, "001010000000002", 0x3002) // never listed while free: no snapshot
+	known.sa.mu.Lock()
+	fresh.sa.mu.Lock()
+	defer known.sa.mu.Unlock()
+	defer fresh.sa.mu.Unlock()
+
+	done := make(chan []SWuAddress, 1)
+	go func() { done <- srv.SWuAddresses(30*time.Second, 8000) }()
+	select {
+	case got := <-done:
+		if got[0].Address != addrA || got[0].IKESAs != 1 || got[0].Sessions != 1 {
+			t.Fatalf("A (last known state): %+v", got[0])
+		}
+		if got[1].Address != addrB || got[1].IKESAs != 1 {
+			t.Fatalf("B (busy in its first exchange): %+v", got[1])
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("SWuAddresses waited for a busy SA")
+	}
+}
