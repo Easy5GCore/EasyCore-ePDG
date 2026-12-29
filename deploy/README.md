@@ -179,7 +179,7 @@ the same either way.
    key and prints its public key). Each node's public key goes into the other node's site file as `PEER_WG_PUBLIC_KEY`. A
    WireGuard key is never shared, and the public keys are not secret.
 5. **Both: the controller.** `sudo deploy/pair.sh controller` builds `easycore-ha` at the tag and commit named in
-   `deploy/pair.pin` (v0.6.0-aa.2), inside a `golang` container with host networking (Docker runs without iptables rules
+   `deploy/pair.pin` (v0.6.0-aa.3), inside a `golang` container with host networking (Docker runs without iptables rules
    here), and installs the binary to `/usr/local/bin` and the units to `/etc/systemd/system`. The build refuses a tag that
    does not point at the pinned commit. To upgrade the controller, change the pin, commit, and run this again on each
    node (restart `easycore-ha` on the standby first).

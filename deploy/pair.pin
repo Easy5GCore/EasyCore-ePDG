@@ -2,6 +2,6 @@
 # EASYCORE_HA_COMMIT is what the tag must point at: the build refuses anything else.
 # To upgrade: set a newer tag and its commit here, commit, then run pair.sh controller on each node.
 EASYCORE_HA_REPO=https://github.com/Easy5GCore/EasyCore-HA.git
-EASYCORE_HA_TAG=v0.6.0-aa.2
-EASYCORE_HA_COMMIT=2a4e1b69872584119325e36cff73d6569c29dde2
+EASYCORE_HA_TAG=v0.6.0-aa.3
+EASYCORE_HA_COMMIT=2c2836a65d259f43e02c965eecbbfd9725cd162d
 GO_IMAGE=golang:1.27-trixie
