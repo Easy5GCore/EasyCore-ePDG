@@ -227,6 +227,7 @@ install_api() {
 
 if [ "$HA" = 1 ]; then
 	install_api
+	settle_units # dual-active: epdg-main.service off, epdg-serve.service the bucket manager's alone
 	if systemctl is-enabled -q easycore-epdg.service 2>/dev/null; then
 		systemctl disable -q easycore-epdg.service
 		echo "disabled easycore-epdg.service: on a pair node only easycore-ha starts the stack" >&2

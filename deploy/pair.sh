@@ -43,6 +43,8 @@
 # Order on a new pair: network.sh --ha and install.sh --ha on both nodes; then on node A: keys, controller,
 # render, init; on node B: keys --pair-key-file (A's), controller, render, init. See deploy/README.md "HA pair".
 # A file you edited by hand is kept and the new version is written next to it as <file>.new.
+# In dual-active the serving unit is epdg-serve.service and the bucket manager alone starts it: render and install.sh leave
+# epdg-main.service disabled (and stopped, on a node that is not the active one); back in active-standby, the reverse.
 # shellcheck source-path=SCRIPTDIR
 set -euo pipefail
 ROOT=$(cd "$(dirname "$(readlink -f "$0")")/.." && pwd)
@@ -381,6 +383,7 @@ X
     tcx: [vc-xfrm0]
     status_url: http://127.0.0.1:8080/api/v1/status
     admin_url: http://127.0.0.1:8080
+    reads: [/etc/default/easycore-epdg, $PREFIX/compose.yml, $PREFIX/compose.aa.yml, $PREFIX/certs]
 X
 	if [ -n "$WIFI_ROUTES" ]; then
 		echo "  routes:"
@@ -452,6 +455,7 @@ cmd_render() {
 		echo "adopted the WireGuard key: $NETKEY is now kept as $WGKEY (0600)"
 	fi
 	put_all
+	settle_units
 	if [ -s "$WGKEY" ]; then
 		# networkd reads the key as systemd-network: a copy of the 0600 master, readable by that group only
 		local grp=root

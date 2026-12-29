@@ -179,7 +179,7 @@ the same either way.
    key and prints its public key). Each node's public key goes into the other node's site file as `PEER_WG_PUBLIC_KEY`. A
    WireGuard key is never shared, and the public keys are not secret.
 5. **Both: the controller.** `sudo deploy/pair.sh controller` builds `easycore-ha` at the tag and commit named in
-   `deploy/pair.pin` (v0.5.7), inside a `golang` container with host networking (Docker runs without iptables rules
+   `deploy/pair.pin` (v0.6.0-aa.1), inside a `golang` container with host networking (Docker runs without iptables rules
    here), and installs the binary to `/usr/local/bin` and the units to `/etc/systemd/system`. The build refuses a tag that
    does not point at the pinned commit. To upgrade the controller, change the pin, commit, and run this again on each
    node (restart `easycore-ha` on the standby first).
@@ -272,6 +272,15 @@ feed (`bucket_adopt`, `bucket_release`, `bucket_move`, `conflict`, `pinned`, `we
 is the daemon's (`tunnel_up`, `tunnel_down`, `call_start`, `call_end`); both are `{boot_id, next, events}`, read with `after=<next>`
 and not audited. On an active-standby node `GET /api/v1/buckets` answers `{"mode":"active-standby"}`.
 
+In dual-active `epdg-serve.service` is the serving unit and the bucket manager is its only starter: `install.sh --ha` and
+`pair.sh render` disable `epdg-main.service` (and stop it, except on the node that is the active one, where it runs until Make
+Active moves the control role; the controller is restarted there after that); back in active-standby they disable
+`epdg-serve.service` and leave `epdg-main.service` as before. The controller's `serving.reads` lists what restarts the
+serving daemon drained when the file sync changes it (`/etc/default/easycore-epdg`, `compose.yml`, `compose.aa.yml`, the
+certificates; not the AAA's files). The node firewall's base rules open UDP 7847 (the bucket manager's peer channel) from the
+two pair-link addresses only. `settings/apply` with `restart: ["epdg"]` restarts this node's serving daemon, drained
+(`easycore-ha serve restart -node <this node>`); EasyManager applies on each node in turn.
+
 In dual-active the ePDG's own `epdg.yaml` names this node's own address: `swm.local_addr` is `NODE_LOOPBACK` (S2b is on it too,
 `S2B_SOURCE=node`), `gtp.hold_address` and the transitional admin listener on `EPDG_IP` are off (the hold sockets have no
 `IP_FREEBIND`, and `EPDG_IP` is not local on the node without bucket 0), and the file is not synced between the nodes (each renders its own;
@@ -297,8 +306,7 @@ and `easycore-ha bucket ... -json`, unchanged):
 | `POST /api/v1/ha/mode {"mode","confirm":true,"values","restart_controller","force"}` | This node's step of the mode switch below, as a job. 409 `ha.mode_needs_manager` unless an EasyManager owns this node |
 
 `POST /api/v1/settings/apply` with `"restart": ["epdg"]` in dual-active is the drained restart of both nodes
-(`easycore-ha serve restart -node both`), not a plain restart; `restart: []` on the second node avoids restarting twice
-when EasyManager applies on both. `POST /api/v1/upgrade` in dual-active drains this node's buckets first (the upgrade is
+(`easycore-ha serve restart -node both`), not a plain restart; EasyManager applies on each node in turn. `POST /api/v1/upgrade` in dual-active drains this node's buckets first (the upgrade is
 refused while calls are up on them, unless `"force": true`), upgrades as usual, and undrains; a failed upgrade leaves the node
 drained (undrain it by hand once it is fixed). The control role's rules are unchanged (active first, Make Active, then the other).
 

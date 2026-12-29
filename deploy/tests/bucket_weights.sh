@@ -61,6 +61,18 @@ assert b["weights"] == {"a": 70, "b": 30} and b["auto_handback"] is False and b[
 assert b["call_free"] == {"quiet": "45s", "rtp_bps": 12000} and b["hold_down"] == "2h"
 PY
 fi
+grep -qxF '    reads: [/etc/default/easycore-epdg, /opt/epdg/compose.yml, /opt/epdg/compose.aa.yml, /opt/epdg/certs]' <<<"$y" || fail "serving.reads: $(grep reads <<<"$y")"
+grep -q '/opt/epdg/aaa' <<<"$(grep reads <<<"$y")" && fail "serving.reads has the AAA's tree"
+# the real controller (EasyCore-HA, the pinned tag) accepts the file: set EASYCORE_HA_BIN to a built easycore-ha
+if [ -n "${EASYCORE_HA_BIN:-}" ]; then
+	real() { # real SITE_KEY=VALUE...
+		ctl "$(with "${AA[@]}" "$@")" >"$T/real.yaml"
+		"$EASYCORE_HA_BIN" check -config "$T/real.yaml" -node "$T/no-node.yaml" >"$T/real.out" 2>&1 || fail "easycore-ha check refuses the rendered file: $(cat "$T/real.out")"
+	}
+	real "$B4"
+	real "$B4" SWU_WEIGHT_A=100 SWU_WEIGHT_B=0
+	real "$B8" BUCKET_HOLD_DOWN=2h BUCKET_AUTO_HANDBACK=off
+fi
 # active-standby does not render them
 as=$("$D/pair.sh" --site "$(with SWU_WEIGHT_A=70 SWU_WEIGHT_B=30)" --dist "$T/dist" --print render 2>&1 | awk '/^### .*\/ha\/epdg.yaml$/{p=1;next} /^### /{p=0} p')
 grep -q "weights" <<<"$as" && fail "active-standby renders weights"
