@@ -311,12 +311,30 @@ func TestRestartControllerRefusesTheActiveNode(t *testing.T) {
 		t.Fatalf("active: %d", c)
 	}
 	e.run.answer["easycore-ha status -json"] = `{"node":"b","role":"standby"}`
-	c, b := e.do(t, "POST", "/api/v1/ha/restart-controller", tok, nil)
+	e.run.answer["easycore-ha version"] = "easycore-ha v0.6.0-aa.2\n"
+	e.run.answer["systemctl show -p MainPID"] = "4242\n"
+	e.run.answer["readlink /proc/4242/exe"] = "/usr/local/bin/easycore-ha\n"
+	c, b := e.do(t, "POST", "/api/v1/ha/controller/restart", tok, map[string]any{"confirm": true})
 	if c != 202 {
 		t.Fatalf("standby: %d %s", c, b)
 	}
-	if j := waitJob(t, e, tok, jobOf(t, b)); j.State != JobDone || !e.run.ran("systemctl restart easycore-ha.service") {
+	if j := waitJob(t, e, tok, jobOf(t, b)); j.State != JobDone || !e.run.ran("systemctl restart easycore-ha.service") || j.Result["running_version"] != "v0.6.0-aa.2" {
 		t.Fatalf("job %+v calls %+v", j, e.run.calls)
+	}
+	// still stale after the restart: the job fails once the wait is over
+	old := controllerSettle
+	controllerSettle = 50 * time.Millisecond
+	defer func() { controllerSettle = old }()
+	e.run.answer["readlink /proc/4242/exe"] = "/usr/local/bin/easycore-ha (deleted)\n"
+	c, b = e.do(t, "POST", "/api/v1/ha/restart-controller", tok, nil)
+	if j := waitJob(t, e, tok, jobOf(t, b)); c != 202 || j.State != JobFailed || !strings.Contains(j.Error, "still not current") {
+		t.Fatalf("stale: %d %+v", c, j)
+	}
+	// dual-active: refused while this node holds buckets
+	e.pairSite(t, dualSite...)
+	e.run.answer["easycore-ha buckets -json"] = bucketsJSON
+	if c, b := e.do(t, "POST", "/api/v1/ha/controller/restart", tok, nil); c != 409 || !strings.Contains(string(b), "buckets.held") {
+		t.Fatalf("holder: %d %s", c, b)
 	}
 }
 
@@ -475,6 +493,9 @@ func TestControllerStateIsReported(t *testing.T) {
 }
 
 func TestStaleControllerRestartsOnlyOnAStandby(t *testing.T) {
+	old := controllerSettle
+	controllerSettle = 50 * time.Millisecond // the fake never becomes current
+	defer func() { controllerSettle = old }()
 	e := newEnv(t)
 	ctx := context.Background()
 	// the active node is never restarted, however often the check runs

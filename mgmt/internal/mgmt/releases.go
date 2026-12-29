@@ -291,6 +291,14 @@ func (s *Server) haRestartController(w http.ResponseWriter, r *http.Request, _ *
 		s.problem(w, 409, "ha.active", "this node is the active node: restarting its controller would drop the service; Make Active on the other node first")
 		return
 	}
+	if site, _ := s.readSite(); site["EPDG_MODE"] == "dual-active" {
+		if b, err := s.bucketsView(r.Context()); err == nil {
+			if held, _ := heldBy(b, site["NODE_ID"]); held > 0 {
+				s.problem(w, 409, "buckets.held", fmt.Sprintf("this node holds %d bucket(s): drain it first (POST /api/v1/buckets/drain)", held))
+				return
+			}
+		}
+	}
 	j, err := s.restartControllerJob("restart_controller")
 	if err != nil {
 		s.problem(w, 429, "busy", err.Error())

@@ -151,6 +151,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/v1/releases", own(s.uploadRelease))
 	m.HandleFunc("DELETE /api/v1/releases/{version}", own(s.deleteRelease))
 	m.HandleFunc("POST /api/v1/ha/restart-controller", own(s.haRestartController))
+	m.HandleFunc("POST /api/v1/ha/controller/restart", own(s.haRestartController)) // the same call under the name EasyManager uses
 	m.HandleFunc("GET /api/v1/certs", own(s.certs))
 	m.HandleFunc("POST /api/v1/certs/regenerate", own(s.certsRegenerate))
 	m.HandleFunc("PUT /api/v1/certs", own(s.certsPut))

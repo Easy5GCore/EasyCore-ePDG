@@ -10,6 +10,7 @@ package mgmt
 
 import (
 	"context"
+	"fmt"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -94,9 +95,31 @@ func (s *Server) haConfigPath() string {
 // restart run).
 func (s *Server) restartControllerJob(kind string) (*Job, error) {
 	return s.jobs.Submit(kind, "Restart the HA controller", func(ctx context.Context, jc *JobCtx) error {
-		return s.step(ctx, jc, "restart easycore-ha.service", Cmd{Name: "systemctl", Args: []string{"restart", "easycore-ha.service"}})
+		if err := s.step(ctx, jc, "restart easycore-ha.service", Cmd{Name: "systemctl", Args: []string{"restart", "easycore-ha.service"}}); err != nil {
+			return err
+		}
+		// wait up to 60 s for the new process to run the installed binary (and its config) and say it is not stale
+		var c ControllerState
+		for deadline := time.Now().Add(controllerSettle); ; {
+			if c = s.controllerState(ctx); c.Running && !c.Stale {
+				break
+			}
+			if time.Now().After(deadline) {
+				return fmt.Errorf("the controller restarted but is still not current after %s (running %v, stale %v %s)", controllerSettle, c.Running, c.Stale, c.StaleReason)
+			}
+			select {
+			case <-ctx.Done():
+				return ctx.Err()
+			case <-time.After(controllerPoll):
+			}
+		}
+		jc.SetResult("running_version", c.RunningVersion)
+		jc.SetResult("stale", false)
+		return nil
 	})
 }
+
+var controllerSettle, controllerPoll = 60 * time.Second, 2 * time.Second
 
 // reconcileController restarts a stale controller on a standby node. It never touches the active node, and it
 // tries each stale process once (a failed restart does not repeat every 15 seconds): the next attempt is for a
