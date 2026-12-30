@@ -281,6 +281,18 @@ func (s *Server) servingImages(ctx context.Context) (want, running string) {
 	return want, running
 }
 
+// drainedBefore: the controller already drains node (false when it does not say).
+func (s *Server) drainedBefore(ctx context.Context, node string) bool {
+	m, err := s.bucketsView(ctx)
+	if err != nil {
+		return false
+	}
+	sv, _ := m["serving"].(map[string]any)
+	n, _ := sv[node].(map[string]any)
+	d, _ := n["draining"].(bool)
+	return d
+}
+
 // dualNode is this node's letter when it is a dual-active pair node, else "".
 func (s *Server) dualNode() string {
 	site, _ := s.readSite()
@@ -295,6 +307,11 @@ func (s *Server) dualNode() string {
 // (else they come back with the auto hand-back after the hold-down). what names the work in the messages.
 func (s *Server) drained(ctx context.Context, jc *JobCtx, what string, force, handBack bool, f func() error) error {
 	node := s.dualNode()
+	if s.drainedBefore(ctx, node) {
+		// EasyManager (or the owner) drained it for longer than this job: it undrains it when its own work is done.
+		jc.Logf("== dual-active: this node is drained already: %s runs, and the node stays drained after it", what)
+		return f()
+	}
 	args := []string{"bucket", "drain", "-node", node}
 	if force {
 		args = append(args, "-force")

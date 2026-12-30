@@ -1041,3 +1041,20 @@ func TestUpgradeRestartsAStaleDaemonWhileDrained(t *testing.T) {
 		t.Fatalf("refused: %v", err)
 	}
 }
+
+func TestAnUpgradeInsideAnEarlierDrainLeavesTheNodeDrained(t *testing.T) {
+	e := newEnv(t)
+	e.claim(t)
+	e.pairSite(t, dualSite...)
+	jc := &JobCtx{m: e.s.jobs, j: &Job{ID: "x"}}
+	e.s.jobs.byID["x"] = jc.j
+	// EasyManager drained node a before it asked for the upgrade
+	e.run.answer["easycore-ha buckets -json"] = `{"serving":{"a":{"draining":true},"b":{"draining":false}}}`
+	ran := false
+	if err := e.s.withDrain(context.Background(), jc, upgradeIn{}, true, func() error { ran = true; return nil }); err != nil || !ran {
+		t.Fatalf("upgrade: %v %v", err, ran)
+	}
+	if e.ranCount("bucket drain") != 0 || e.ranCount("bucket undrain") != 0 {
+		t.Fatalf("the job drained or undrained a node someone else drained: %v", e.run.calls)
+	}
+}
