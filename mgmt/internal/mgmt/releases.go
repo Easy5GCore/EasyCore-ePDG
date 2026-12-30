@@ -268,6 +268,7 @@ func (s *Server) doUpgradeRelease(ctx context.Context, jc *JobCtx, in upgradeIn,
 		}
 	}
 	jc.SetResult("controller_new", controller)
+	kept := s.keptAfterUpgrade(jc, sum)
 	if _, err := os.Stat(s.cfg.deploy("api.sh")); err == nil {
 		jc.Logf("== api.sh install --binary (detached: this API restarts)")
 		_, _ = s.run.Run(ctx, Cmd{Name: "systemd-run", Args: []string{"--on-active=3", "--unit=easycore-epdg-api-upgrade", s.cfg.deploy("api.sh"), "install", "--binary", filepath.Join(dir, "bin", "easycore-epdg-api")}, Managed: true})
@@ -275,7 +276,7 @@ func (s *Server) doUpgradeRelease(ctx context.Context, jc *JobCtx, in upgradeIn,
 	if in.RestartController && controller {
 		jc.Logf("== the controller is restarted by the caller on the standby (POST /api/v1/ha/restart-controller); the running one keeps its old binary until then (the API restarts a stale controller by itself once the node is a standby)")
 	}
-	return nil
+	return kept
 }
 
 // haRestartController restarts easycore-ha so it runs the binary an upgrade installed. It refuses on the active node:

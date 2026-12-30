@@ -197,6 +197,10 @@ build "$AAA_IMAGE" "$D/aaa/Dockerfile" "$D/aaa" --label "org.opencontainers.imag
 build "$EPDG_IMAGE" "$D/epdg/Dockerfile" "$ROOT" --build-arg "VERSION=$VERSION" --label "org.opencontainers.image.revision=$REV"
 
 # --- the files; a target edited by hand is kept (its last installed version is under $PREFIX/.base)
+# The kit's release, for the pair's file sync (EasyCore-HA sync.release_file): written before the files below, so this
+# node, as the standby, never takes the other node's files while that node still runs another release.
+install -d -m 0755 /var/lib/epdg/state
+printf '%s\n' "$REV" >/var/lib/epdg/state/kit-release
 put_all
 "$D/gen-certs.sh" "$PREFIX/certs" "$FQDN"
 install -d -m 0755 "$PREFIX/run/epdg-log" "$PREFIX/run/aaa-log" /var/lib/epdg/state
