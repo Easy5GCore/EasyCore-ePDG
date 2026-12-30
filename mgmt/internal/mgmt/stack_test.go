@@ -76,7 +76,7 @@ func TestMergeAAAGolden(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for k, w := range map[string]string{"diameter.origin_host": "aaa.epc.mnc001.mcc001.3gppnetwork.org", "diameter.listen_ip": "203.0.113.11", "diameter.watchdog_okay": "3", "logging.error_level": "error", "diameter.apps": "swm,s6b,swx", "aka.network_name": "wlan.mnc001.mcc001.3gppnetwork.org", "logging.file_size": "10485760"} {
+	for k, w := range map[string]string{"diameter.origin_host": "aaa.epc.mnc001.mcc001.3gppnetwork.org", "diameter.listen_ip": "203.0.113.11", "diameter.watchdog_okay": "0", "logging.error_level": "error", "diameter.apps": "swm,s6b,swx", "aka.network_name": "wlan.mnc001.mcc001.3gppnetwork.org", "logging.file_size": "10485760"} {
 		if base[k] != w {
 			t.Errorf("baseline %s = %q, want %q", k, base[k], w)
 		}

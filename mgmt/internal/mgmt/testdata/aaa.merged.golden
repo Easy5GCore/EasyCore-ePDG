@@ -11,7 +11,10 @@
      {proto, tcp},
      {connect_timer, 30000},
      {watchdog_timer, 30000},
-     {watchdog_config, [{okay, 3}, {suspect, 2}]},
+     %% okay 0: a peer that reconnects (the ePDG daemon restarted, or the AAA moved to the other node) is served at
+     %% once. With RFC 3539's REOPEN (okay 3) Erlang diameter throws its requests away until 3 watchdog exchanges
+     %% passed, 90 s at a 30 s watchdog: every authentication in that time fails.
+     {watchdog_config, [{okay, 0}, {suspect, 2}]},
      {apps, [swm, swx]},
      {peers, [{peer1, tcp}]}
     ]},
