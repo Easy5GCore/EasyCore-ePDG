@@ -34,22 +34,30 @@ func TestRouting(t *testing.T) {
 	delete(e.run.fail, "vtysh -c show bfd peers json")
 	e.run.answer["vtysh -c show bfd peers json"] = `[{"multihop":false,"peer":"198.51.100.1","local":"198.51.100.23","interface":"ens19","status":"up","uptime":120,"diagnostic":"ok","remote-diagnostic":"ok","receive-interval":1000,"transmit-interval":1000,"detect-multiplier":3,"remote-receive-interval":500,"remote-transmit-interval":1000,"remote-detect-multiplier":3},
 	 {"multihop":false,"peer":"198.51.100.19","interface":"ens19","status":"down","downtime":30,"diagnostic":"control detection time expired","receive-interval":1000,"transmit-interval":1000,"detect-multiplier":3},
+	 {"multihop":false,"peer":"198.51.100.31","interface":"ens19","status":"down","downtime":900,"diagnostic":"ok","remote-diagnostic":"ok","remote-id":0,"receive-interval":1000,"transmit-interval":1000,"detect-multiplier":3,"remote-receive-interval":1000,"remote-transmit-interval":1000,"remote-detect-multiplier":3},
 	 {"multihop":true,"peer":"192.0.2.47","status":"up"}]`
-	e.run.answer["vtysh -c show bfd peers counters json"] = `[{"peer":"198.51.100.1","local":"198.51.100.23","interface":"ens19","session-up":2,"session-down":1}]`
+	e.run.answer["vtysh -c show bfd peers counters json"] = `[{"peer":"198.51.100.1","local":"198.51.100.23","interface":"ens19","session-up":2,"session-down":1},{"peer":"198.51.100.31","interface":"ens19","session-up":0,"session-down":0}]`
 	v = routingView{}
 	_, b = e.do(t, "GET", "/api/v1/routing", tok, nil)
 	if err := json.Unmarshal(b, &v); err != nil {
 		t.Fatal(err)
 	}
-	if !v.BFD.Enabled || !v.BFD.Running || len(v.BFD.Peers) != 2 {
+	if !v.BFD.Enabled || !v.BFD.Running || len(v.BFD.Peers) != 3 {
 		t.Fatalf("bfd: %s", b)
 	}
 	up := v.BFD.Peers[0]
 	if up.Peer != "198.51.100.1" || up.DetectMs != 3000 || up.SessionDown != 1 || up.SessionUp != 2 {
 		t.Fatalf("up peer: %+v", up)
 	}
-	if v.BFD.Peers[1].DetectMs != 0 || v.BFD.Peers[1].Diagnostic != "control detection time expired" {
-		t.Fatalf("down peer: %+v", v.BFD.Peers[1])
+	if up.State != "up" {
+		t.Fatalf("up peer state %q", up.State)
+	}
+	if v.BFD.Peers[1].DetectMs != 0 || v.BFD.Peers[1].Diagnostic != "control detection time expired" || v.BFD.Peers[1].State != "down" {
+		t.Fatalf("down peer (a BFD session that timed out): %+v", v.BFD.Peers[1])
+	}
+	// a neighbour that never answered BFD: no BFD there, not a failure
+	if v.BFD.Peers[2].State != "no_bfd" || v.BFD.Peers[2].Status != "down" {
+		t.Fatalf("neighbour without BFD: %+v", v.BFD.Peers[2])
 	}
 
 	// BFD on but bfdd not answering: an error

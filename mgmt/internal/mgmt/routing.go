@@ -25,10 +25,15 @@ type ospfNeighbor struct {
 }
 
 type bfdPeer struct {
-	Peer             string `json:"peer"`
-	Local            string `json:"local,omitempty"`
-	Interface        string `json:"interface,omitempty"`
+	Peer      string `json:"peer"`
+	Local     string `json:"local,omitempty"`
+	Interface string `json:"interface,omitempty"`
+	// Status is FRR's session status (up, down, init, ...). State is what
+	// to show: "no_bfd" for a session that has never come up since bfdd
+	// started (the neighbour runs no BFD: OSPF works as before without
+	// it), else Status.
 	Status           string `json:"status"`
+	State            string `json:"state"`
 	UptimeS          int64  `json:"uptime_s"`
 	DowntimeS        int64  `json:"downtime_s"`
 	Diagnostic       string `json:"diagnostic,omitempty"`
@@ -39,6 +44,9 @@ type bfdPeer struct {
 	RemoteRxMs       int64  `json:"remote_rx_ms"`
 	RemoteTxMs       int64  `json:"remote_tx_ms"`
 	RemoteMultiplier int64  `json:"remote_multiplier"`
+	// RemoteID is the peer's discriminator: 0 while nothing has been heard
+	// from it (RFC 5880 6.8.1).
+	RemoteID int64 `json:"remote_id"`
 	// DetectMs is how long this node waits before it calls the peer down; 0 while the session is not up.
 	DetectMs    int64 `json:"detect_ms"`
 	SessionUp   int64 `json:"session_up"`
@@ -147,6 +155,7 @@ func (s *Server) routingState(ctx context.Context) routingView {
 			Diagnostic: str(p, "diagnostic"), RemoteDiagnostic: str(p, "remote-diagnostic"),
 			RxMs: num(p, "receive-interval"), TxMs: num(p, "transmit-interval"), Multiplier: num(p, "detect-multiplier"),
 			RemoteRxMs: num(p, "remote-receive-interval"), RemoteTxMs: num(p, "remote-transmit-interval"), RemoteMultiplier: num(p, "remote-detect-multiplier"),
+			RemoteID: num(p, "remote-id"),
 		}
 		if bp.Status == "up" {
 			// RFC 5880 6.8.4: the remote multiplier times the slower of this node's receive and the peer's transmit interval
@@ -155,10 +164,22 @@ func (s *Server) routingState(ctx context.Context) routingView {
 		if c := cnt[key(p)]; c != nil {
 			bp.SessionUp, bp.SessionDown = num(c, "session-up"), num(c, "session-down")
 		}
+		bp.State = bfdState(bp)
 		v.BFD.Peers = append(v.BFD.Peers, bp)
 	}
 	sort.Slice(v.BFD.Peers, func(i, j int) bool { return v.BFD.Peers[i].Peer < v.BFD.Peers[j].Peer })
 	return v
+}
+
+// bfdState is the state to show for a peer. A session that is not up, has
+// never been up since bfdd started, never timed out and has never heard
+// from the peer belongs to a neighbour without BFD (bfdd seeds the remote
+// timers with its defaults, so they tell nothing).
+func bfdState(p bfdPeer) string {
+	if p.Status != "up" && p.SessionUp == 0 && p.RemoteID == 0 && (p.Diagnostic == "" || p.Diagnostic == "ok") {
+		return "no_bfd"
+	}
+	return p.Status
 }
 
 func str(m map[string]any, k string) string {
