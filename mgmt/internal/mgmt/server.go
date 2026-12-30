@@ -123,6 +123,7 @@ func (s *Server) Handler() http.Handler {
 	m.HandleFunc("POST /api/v1/settings/confirm", own(s.confirmNetwork))
 	m.HandleFunc("POST /api/v1/settings/revert", own(s.revertNetwork))
 	m.HandleFunc("GET /api/v1/services", own(s.services))
+	m.HandleFunc("GET /api/v1/routing", own(s.routing))
 	m.HandleFunc("POST /api/v1/services/{name}/restart", own(s.restartService))
 	m.HandleFunc("POST /api/v1/services/{name}/{action}", own(s.unitAction))
 	m.HandleFunc("GET /api/v1/logs", own(s.logs))

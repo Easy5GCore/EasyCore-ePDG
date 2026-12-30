@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Golden test of the OSPF authentication and timers on the transit interface (OSPF_AUTH_KEY, OSPF_HELLO, OSPF_DEAD,
-# OSPF_COST), plus the refusals. Renders with --print: no root, no host changes. The key never appears in --print output.
+# Golden test of the OSPF authentication, timers and BFD on the transit interface (OSPF_AUTH_KEY, OSPF_HELLO, OSPF_DEAD,
+# OSPF_COST, OSPF_BFD*), plus the refusals. Renders with --print: no root, no host changes. The key never appears in --print output.
 #   deploy/tests/ospf_auth.sh [--update]
 set -euo pipefail
 D=$(cd "$(dirname "$0")/.." && pwd)
@@ -24,6 +24,12 @@ if grep -q s3cretKey <<<"$out"; then echo "FAIL: --print shows the OSPF key" >&2
 block <<<"$out" | check "auth and timers" ospf_auth_timers.golden
 out=$(render)
 block <<<"$out" | check "no auth, default timers" ospf_default.golden
+if grep -q 'bfd' <<<"$out"; then echo "FAIL: BFD without OSPF_BFD=yes" >&2; exit 1; fi
+# BFD: the profile and the transit interface
+out=$(render OSPF_BFD=yes OSPF_BFD_INTERVAL=500 OSPF_BFD_MULTIPLIER=3)
+{ awk '/^bfd$/{i=1} i{print} i&&/^exit$/{i=0}' <<<"$out"; block <<<"$out"; } | check "BFD" ospf_bfd.golden
+out=$(render OSPF_BFD=yes)
+if ! grep -q '^  transmit-interval 1000$' <<<"$out" || ! grep -q '^  detect-multiplier 3$' <<<"$out"; then echo "FAIL: the BFD defaults" >&2; exit 1; fi
 # the key itself reaches the real file (--out writes the rendered files)
 mkdir "$T/out"
 render 'OSPF_AUTH_KEY="s3cretKey"' >/dev/null
@@ -41,4 +47,7 @@ refuse "a dead interval not above hello" OSPF_HELLO=10 OSPF_DEAD=10
 refuse "hello 0" OSPF_HELLO=0
 refuse "a non-numeric cost" OSPF_COST=abc
 refuse "cost 70000" OSPF_COST=70000
+refuse "OSPF_BFD on" OSPF_BFD=on
+refuse "a BFD interval of 5 ms" OSPF_BFD=yes OSPF_BFD_INTERVAL=5
+refuse "a BFD multiplier of 1" OSPF_BFD=yes OSPF_BFD_MULTIPLIER=1
 echo ok

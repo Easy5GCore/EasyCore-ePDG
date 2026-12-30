@@ -871,9 +871,23 @@ func TestOSPFSettings(t *testing.T) {
 		"cost zero":                {"OSPF_COST": "0"},
 		"dead below hello":         {"OSPF_HELLO": "9", "OSPF_DEAD": "9"},
 		"hello above default dead": {"OSPF_HELLO": "50", "OSPF_DEAD": ""},
+		"bfd on":                   {"OSPF_BFD": "on"},
+		"bfd interval 5 ms":        {"OSPF_BFD_INTERVAL": "5"},
+		"bfd interval 70000 ms":    {"OSPF_BFD_INTERVAL": "70000"},
+		"bfd multiplier 1":         {"OSPF_BFD_MULTIPLIER": "1"},
+		"bfd multiplier 300":       {"OSPF_BFD_MULTIPLIER": "300"},
 	} {
 		if c, b := e.do(t, "PUT", "/api/v1/settings", tok, map[string]any{"values": v, "accept_hand_edits": true}); c != 422 {
 			t.Errorf("%s: %d %s", name, c, b)
+		}
+	}
+	if c, b := e.do(t, "PUT", "/api/v1/settings", tok, map[string]any{"values": map[string]string{"OSPF_BFD": "yes", "OSPF_BFD_INTERVAL": "500", "OSPF_BFD_MULTIPLIER": "3"}, "accept_hand_edits": true}); c != 200 {
+		t.Fatalf("bfd: %d %s", c, b)
+	}
+	raw, _ = os.ReadFile(e.s.cfg.Site)
+	for _, l := range []string{"OSPF_BFD=yes", "OSPF_BFD_INTERVAL=500", "OSPF_BFD_MULTIPLIER=3"} {
+		if !strings.Contains(string(raw), l) {
+			t.Errorf("the site file lacks %s", l)
 		}
 	}
 	for _, f := range Fields {

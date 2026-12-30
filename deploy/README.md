@@ -585,6 +585,7 @@ and syslog, runs one at a time as a job, and `GET /api/v1/jobs/{id}` has its log
 | `GET /api/v1/services`, `GET /services/{name}`, `POST /services/{name}/restart`, `GET /logs`, `GET /logs/files/{build,audit}` | The kit's systemd units and compose containers; restart only those; journald and container logs |
 | `GET /api/v1/alerts/active` | This node's own alerts, worked out on each call, in the shape EasyIMS, EasyOpen5GS and EasyDNS answer (`rule`, `key`, `title`, `detail`, `severity`, `since`, `firing`, `last_sent`, `rule_title`; `firing` is always true). Rules: `container_down` (the `aaa` or `epdg` container missing or not running; nothing on a standby or in maintenance), `ike_errors` and `swm_errors` (IKE and SWm/Diameter failure lines in the container logs of the last 5 minutes: warning from 5, critical from 50), `ha_state` (fault, isolated, failing health checks, peer not seen, peer heartbeats failing authentication), `disk_low` (warning from 85 %, critical from 95 %), `cert_expiry` (the IKE and AAA certificates and the API's own: warning under 30 days, critical under 7 or expired). The kit sends nothing itself: EasyManager's alert engine polls it and holds the channels |
 | `GET /api/v1/metrics/node` | The host's node-exporter metrics (Prometheus text) for EasyManager to federate. `deploy/api.sh install` installs `prometheus-node-exporter` bound to `127.0.0.1:9100` (no port is opened; the same as EasyDNS), and the API reads it for the owner token. 503 when the exporter is not running |
+| `GET /api/v1/routing` | The transit link as FRR sees it, read only: the OSPF neighbours (state, dead timer) and, with `OSPF_BFD=yes`, the BFD sessions (status, timers, detection time, up and down counts) |
 | `POST /api/v1/services/{name}/start`, `stop`, `enable`, `disable` | The kit's units only (job); `enable` and `disable` take `{"now": true}`; the API never stops or disables itself |
 | `POST /api/v1/backups/full` | Runs `backup.sh` with a passphrase from the request and streams the age file |
 | `POST /api/v1/restore` | Upload and passphrase, run as a job through `install.sh --restore` |
@@ -682,7 +683,11 @@ touched and the job log says so. The API serves the new certificate at its next 
 
 `install.sh` and `api.sh install` install `nftables`, `chrony`, `rsyslog` and `cloud-guest-utils` (`growpart`) when they
 are missing. The OSPF key and timers of the transit link are site keys (`OSPF_AUTH_KEY`, `OSPF_HELLO`, `OSPF_DEAD`,
-`OSPF_COST`) in `PUT /api/v1/settings`; the key is never shown (`********`).
+`OSPF_COST`) in `PUT /api/v1/settings`; the key is never shown (`********`). BFD on that link is `OSPF_BFD=yes`
+(`OSPF_BFD_INTERVAL` ms, default 1000, and `OSPF_BFD_MULTIPLIER`, default 3): the router then drops a dead node in about
+3 s instead of the 40 s dead interval, so the other pair node takes its addresses over in seconds. The router must run
+BFD for OSPF on the link too; until it does the sessions stay down and OSPF works as before. `GET /api/v1/routing` shows
+the sessions.
 
 ## Notes
 

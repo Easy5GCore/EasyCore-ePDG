@@ -58,6 +58,9 @@ var Fields = []Field{
 	{Key: "OSPF_HELLO", Group: "network", Kind: "int", Label: "OSPF Hello Interval", Help: "Seconds, 1 to 65535. Empty: the default (10).", Network: true},
 	{Key: "OSPF_DEAD", Group: "network", Kind: "int", Label: "OSPF Dead Interval", Help: "Seconds, 1 to 65535, longer than the hello interval. Empty: the default (40).", Network: true},
 	{Key: "OSPF_COST", Group: "network", Kind: "int", Label: "OSPF Interface Cost", Help: "1 to 65535. Empty: the default.", Network: true},
+	{Key: "OSPF_BFD", Group: "network", Kind: "enum", Enum: []string{"yes", "no"}, Label: "OSPF BFD", Help: "BFD on the transit link: the router sees a dead node in about interval x multiplier instead of the OSPF dead interval, so a pair node takes over in seconds. The router must run BFD for OSPF on that link too; without it the session stays down and OSPF works as before.", Default: "no", Network: true},
+	{Key: "OSPF_BFD_INTERVAL", Group: "network", Kind: "int", Label: "BFD Interval", Help: "Milliseconds, 10 to 60000: the transmit and receive interval. The slower side of the link wins. Empty: 1000 (a 3 s detection with the default multiplier; lower it only on hosts that never stall).", Network: true},
+	{Key: "OSPF_BFD_MULTIPLIER", Group: "network", Kind: "int", Label: "BFD Multiplier", Help: "Missed packets before the session goes down, 2 to 255. Empty: 3.", Network: true},
 	{Key: "SERVICE_IPS_EXTRA", Group: "network", Kind: "ipv4list", Label: "Extra Service Addresses", Help: "More service /32s on svc0; they float with the pair.", Network: true},
 	{Key: "NODE_LOOPBACK", Group: "network", Kind: "ipv4", Label: "Node Loopback", Help: "This node's own /32, announced into OSPF. Required on a pair node.", PerNode: true, Network: true},
 	{Key: "WIFI_ROUTES", Group: "network", Kind: "cidrlist", Label: "Wi-Fi Routes", Help: "The phones' Wi-Fi networks, reached through the transit gateway.", Network: true},
@@ -215,6 +218,14 @@ func validateValue(f Field, v string) error {
 		case "CALL_RTP_BPS":
 			if n < 1 || n > 10000000 {
 				return errors.New("must be 1 to 10000000 bytes per second")
+			}
+		case "OSPF_BFD_INTERVAL":
+			if n < 10 || n > 60000 {
+				return errors.New("must be 10 to 60000 ms")
+			}
+		case "OSPF_BFD_MULTIPLIER":
+			if n < 2 || n > 255 {
+				return errors.New("must be 2 to 255")
 			}
 		}
 	case "ospfkey":

@@ -79,6 +79,12 @@ done
 if [ -n "$OSPF_HELLO$OSPF_DEAD" ]; then
 	[ "${OSPF_DEAD:-40}" -gt "${OSPF_HELLO:-10}" ] || die "OSPF_DEAD (${OSPF_DEAD:-40}) must be longer than OSPF_HELLO (${OSPF_HELLO:-10}); the defaults are 40 and 10"
 fi
+case "$OSPF_BFD" in "" | yes | no) ;; *) die "OSPF_BFD must be yes or no: '$OSPF_BFD'" ;; esac
+for k in OSPF_BFD_INTERVAL OSPF_BFD_MULTIPLIER; do
+	[ -z "${!k}" ] || [[ ${!k} =~ ^[0-9]{1,5}$ ]] || die "$k must be a number: '${!k}'"
+done
+[ -z "$OSPF_BFD_INTERVAL" ] || { [ "$OSPF_BFD_INTERVAL" -ge 10 ] && [ "$OSPF_BFD_INTERVAL" -le 60000 ]; } || die "OSPF_BFD_INTERVAL must be 10 to 60000 ms: '$OSPF_BFD_INTERVAL'"
+[ -z "$OSPF_BFD_MULTIPLIER" ] || { [ "$OSPF_BFD_MULTIPLIER" -ge 2 ] && [ "$OSPF_BFD_MULTIPLIER" -le 255 ]; } || die "OSPF_BFD_MULTIPLIER must be 2 to 255: '$OSPF_BFD_MULTIPLIER'"
 for n in $SERVICE_IPS_EXTRA; do ipv4 "$n" || die "SERVICE_IPS_EXTRA in $SITE: '$n' is not an IPv4 address"; done
 if [ -n "$NODE_LOOPBACK" ]; then need_ipv4 NODE_LOOPBACK; fi
 if [ "$HA" = 1 ]; then need_set NODE_LOOPBACK; fi
@@ -102,6 +108,7 @@ fi
 # is active), else the ePDG's own address: it installs its ESP SAs with the source of its route to the phone
 SRC=${NODE_LOOPBACK:-$EPDG_IP}
 T=$TRANSIT_IF
+BFD_PROFILE=easycore-epdg # the BFD timers of the transit link (OSPF_BFD=yes)
 
 # --- the files
 ST=$(mktemp -d)
@@ -179,6 +186,11 @@ X
 	if [ -n "$OSPF_DENY_NETS" ]; then printf 'route-map OSPF-IMPORT deny 10\n match ip address prefix-list OSPF-DENY\nexit\n'; fi
 	printf 'route-map OSPF-IMPORT permit 20\n match ip address prefix-list SVC-NETS\n set src %s\nexit\n' "$SRC"
 	printf 'route-map OSPF-IMPORT deny 30\nexit\n!\nip protocol ospf route-map OSPF-IMPORT\n'
+	if [ "$OSPF_BFD" = yes ]; then
+		echo "! BFD on the transit link (OSPF_BFD=yes): the router drops a dead node in interval x multiplier ms"
+		printf 'bfd\n profile %s\n  detect-multiplier %s\n  transmit-interval %s\n  receive-interval %s\n exit\nexit\n!\n' \
+			"$BFD_PROFILE" "${OSPF_BFD_MULTIPLIER:-3}" "${OSPF_BFD_INTERVAL:-1000}" "${OSPF_BFD_INTERVAL:-1000}"
+	fi
 	printf 'interface %s\n ip ospf area %s\n' "$T" "$OSPF_AREA"
 	[ -z "$TRANSIT_MTU" ] || echo " ip ospf mtu-ignore"
 	if [ -n "$OSPF_AUTH_KEY" ]; then
@@ -188,6 +200,7 @@ X
 	[ -z "$OSPF_HELLO" ] || echo " ip ospf hello-interval $OSPF_HELLO"
 	[ -z "$OSPF_DEAD" ] || echo " ip ospf dead-interval $OSPF_DEAD"
 	[ -z "$OSPF_COST" ] || echo " ip ospf cost $OSPF_COST"
+	[ "$OSPF_BFD" != yes ] || printf ' ip ospf bfd\n ip ospf bfd profile %s\n' "$BFD_PROFILE"
 	printf ' ip ospf network broadcast\n ip ospf priority 0\nexit\n!\n'
 	printf 'interface svc0\n ip ospf area %s\n ip ospf passive\nexit\n!\n' "$OSPF_AREA"
 	for i in ${SWU_IFS[@]+"${SWU_IFS[@]}"}; do printf 'interface %s\n ip ospf area %s\n ip ospf passive\nexit\n!\n' "$i" "$OSPF_AREA"; done
@@ -252,6 +265,11 @@ changed '/etc/systemd/*' && net_changed=1
 changed '/etc/frr/*' && frr_changed=1
 if grep -q '^ospfd=no' /etc/frr/daemons 2>/dev/null; then
 	sed -i 's/^ospfd=no/ospfd=yes/' /etc/frr/daemons
+	frr_changed=1
+fi
+# bfdd runs only with OSPF_BFD=yes; FRR reads the daemons file at start only (the restart below)
+if [ "$OSPF_BFD" = yes ] && grep -q '^bfdd=no' /etc/frr/daemons 2>/dev/null; then
+	sed -i 's/^bfdd=no/bfdd=yes/' /etc/frr/daemons
 	frr_changed=1
 fi
 if [ "$net_changed" = 1 ]; then
