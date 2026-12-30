@@ -1001,3 +1001,43 @@ func TestApplyNetworkChangeDrainsADualActiveNode(t *testing.T) {
 		t.Fatalf("active-standby: %s %s", j.State, j.Error)
 	}
 }
+
+func TestUpgradeRestartsAStaleDaemonWhileDrained(t *testing.T) {
+	e := newEnv(t)
+	e.claim(t)
+	e.pairSite(t, dualSite...)
+	jc := &JobCtx{m: e.s.jobs, j: &Job{ID: "x"}}
+	e.s.jobs.byID["x"] = jc.j
+	if err := os.MkdirAll(e.s.cfg.Prefix, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	compose := filepath.Join(e.s.cfg.Prefix, "compose.yml")
+	if err := os.WriteFile(compose, []byte("services:\n  epdg:\n    image: easycore-epdg:new000000000\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	e.run.answer["easycore-ha serve restart"] = okAnswer
+	// the daemon runs the old image: the controller restarts it on this node
+	e.run.answer["docker ps"] = `{"Names":"epdg-aaa-1","Image":"easycore-epdg-aaa:x","State":"running"}` + "\n" + `{"Names":"epdg-epdg-1","Image":"easycore-epdg:old000000000","State":"running"}`
+	if err := e.s.restartStaleServing(context.Background(), jc, false); err != nil || !e.run.ran("easycore-ha serve restart -node a -json") {
+		t.Fatalf("stale: %v", err)
+	}
+	// already on the new image, or active-standby: no restart
+	n := e.ranCount("serve restart")
+	e.run.answer["docker ps"] = `{"Names":"epdg-epdg-1","Image":"easycore-epdg:new000000000","State":"running"}`
+	if err := e.s.restartStaleServing(context.Background(), jc, false); err != nil || e.ranCount("serve restart") != n {
+		t.Fatalf("current: %v", err)
+	}
+	e2 := newEnv(t)
+	e2.claim(t)
+	e2.pairSite(t)
+	e2.run.answer["docker ps"] = `{"Names":"epdg-epdg-1","Image":"easycore-epdg:old000000000","State":"running"}`
+	if err := e2.s.restartStaleServing(context.Background(), jc, false); err != nil || e2.ranCount("serve restart") != 0 {
+		t.Fatalf("active-standby: %v", err)
+	}
+	// a refused restart fails the upgrade (the node stays drained)
+	e.run.answer["docker ps"] = `{"Names":"epdg-epdg-1","Image":"easycore-epdg:old000000000","State":"running"}`
+	e.run.answer["easycore-ha serve restart"] = `{"accepted":false,"reason":"busy"}`
+	if err := e.s.restartStaleServing(context.Background(), jc, false); err == nil || !strings.Contains(err.Error(), "busy") {
+		t.Fatalf("refused: %v", err)
+	}
+}

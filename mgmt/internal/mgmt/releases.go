@@ -268,6 +268,11 @@ func (s *Server) doUpgradeRelease(ctx context.Context, jc *JobCtx, in upgradeIn,
 		}
 	}
 	jc.SetResult("controller_new", controller)
+	if !in.DryRun && ha {
+		if err := s.restartStaleServing(ctx, jc, in.Force); err != nil {
+			return err
+		}
+	}
 	kept := s.keptAfterUpgrade(jc, sum)
 	if _, err := os.Stat(s.cfg.deploy("api.sh")); err == nil {
 		jc.Logf("== api.sh install --binary (detached: this API restarts)")

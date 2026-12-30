@@ -249,6 +249,38 @@ func (s *Server) withDrain(ctx context.Context, jc *JobCtx, in upgradeIn, ha boo
 	return s.drained(ctx, jc, "the upgrade", in.Force, false, f)
 }
 
+// restartStaleServing moves this dual-active node's ePDG daemon to the image the kit's compose.yml names, by the
+// controller's drained restart, when it runs another one. An upgrade calls it while the node is drained (withDrain)
+// and before the API reinstalls itself: install.sh writes the files and starts nothing on a pair node, both nodes
+// serve all the time in dual-active, and the controller restarts the daemon only for files the sync brought.
+func (s *Server) restartStaleServing(ctx context.Context, jc *JobCtx, force bool) error {
+	node := s.dualNode()
+	if node == "" {
+		return nil
+	}
+	want, running := s.servingImages(ctx)
+	if want == "" || running == "" || want == running {
+		return nil
+	}
+	jc.Logf("== the ePDG runs %s and the kit's files name %s: restarting it (this node is drained)", running, want)
+	return s.serveRestart(ctx, jc, node, force)
+}
+
+// servingImages: the ePDG image compose.yml names, and the one the running ePDG container runs ("" when unknown).
+func (s *Server) servingImages(ctx context.Context) (want, running string) {
+	if b, err := os.ReadFile(filepath.Join(s.cfg.Prefix, "compose.yml")); err == nil {
+		if m := reComposeImage.FindSubmatch(b); m != nil {
+			want = "easycore-epdg:" + string(m[1])
+		}
+	}
+	for _, c := range s.containers(ctx) {
+		if strings.HasPrefix(c.Image, "easycore-epdg:") && c.State == "running" {
+			running = c.Image
+		}
+	}
+	return want, running
+}
+
 // dualNode is this node's letter when it is a dual-active pair node, else "".
 func (s *Server) dualNode() string {
 	site, _ := s.readSite()
@@ -282,9 +314,9 @@ func (s *Server) drained(ctx context.Context, jc *JobCtx, what string, force, ha
 		return err
 	}
 	jc.Logf("== dual-active: undraining this node")
-	// The new files make the controller restart the serving daemon (a drained restart, "restart (files changed)"),
-	// and it refuses other commands as busy while that runs: wait for it (the lab, 2026-12-30: the undrain came
-	// seconds after the upgrade and was refused, and the node stayed drained).
+	// The controller refuses other commands as busy while it runs a job (a restart for files the sync brought, for
+	// one): wait for it (the lab, 2026-12-30: the undrain came seconds after the upgrade and was refused, and the
+	// node stayed drained).
 	deadline := time.Now().Add(undrainWait)
 	for {
 		m, res, err = s.ctl(ctx, 2*time.Minute, nil, "bucket", "undrain", "-node", node, "-json")

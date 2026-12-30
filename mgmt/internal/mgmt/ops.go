@@ -931,6 +931,11 @@ func (s *Server) doUpgrade(ctx context.Context, jc *JobCtx, in upgradeIn, ha boo
 			return err
 		}
 	}
+	if !in.DryRun && ha {
+		if err := s.restartStaleServing(ctx, jc, in.Force); err != nil {
+			return err
+		}
+	}
 	kept := s.keptAfterUpgrade(jc, sum)
 	// the API itself: reinstalled detached, because installing restarts this process
 	if _, err := os.Stat(s.cfg.deploy("api.sh")); err == nil {
