@@ -118,7 +118,7 @@ type SWuAddressEntry struct {
 	Accepting   bool     `json:"accepting" doc:"IKE_SA_INIT on this address is answered (false: dropped silently)"`
 	IKESAs      int      `json:"ike_sas"`
 	Sessions    int      `json:"sessions"`
-	Calls       int      `json:"calls" doc:"IKE SAs whose session has a bearer with QCI 1 or 2"`
+	Calls       int      `json:"calls" doc:"IKE SAs in a call: a bearer with QCI 1 or 2, or ESP traffic above rtp_bps in the last quiet_sec seconds (a Wi-Fi call on the default bearer)"`
 	ActiveMedia int      `json:"active_media" doc:"IKE SAs with ESP traffic above rtp_bps in the last quiet_sec seconds"`
 	Linked      []string `json:"linked_addresses" doc:"other addresses with an IKE SA of the same IMSI"`
 	InitDropped uint64   `json:"init_dropped" doc:"IKE_SA_INIT dropped while not accepting (since start)"`

@@ -242,8 +242,12 @@ func TestActiveMediaFromCounters(t *testing.T) {
 			t.Errorf("SA %x active_media = %v, want %v", s.SPII, s.ActiveMedia, want)
 		}
 	}
+	// a Wi-Fi call without a dedicated bearer is a call: the count the bucket page shows
+	if got[0].Calls != 1 {
+		t.Fatalf("calls = %d, want 1 (media on the default bearer): %+v", got[0].Calls, got[0])
+	}
 	// a threshold above the busy SA's rate: nothing is active
-	if got := srv.SWuAddresses(30*time.Second, 1_000_000); got[0].ActiveMedia != 0 {
+	if got := srv.SWuAddresses(30*time.Second, 1_000_000); got[0].ActiveMedia != 0 || got[0].Calls != 0 {
 		t.Fatalf("rtp_bps 1M: %+v", got[0])
 	}
 }

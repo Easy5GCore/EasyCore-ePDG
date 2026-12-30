@@ -156,3 +156,50 @@ func TestNilRecorder(t *testing.T) {
 	r.CallStart("s", 1, 1)
 	r.CallEnd("s", 1, CallPGW)
 }
+
+func TestMediaCall(t *testing.T) {
+	r := New(100, "a")
+	t0 := time.Date(2026, 12, 30, 6, 0, 0, 0, time.UTC)
+	now := fixed(r, t0)
+	r.TunnelUp(1, "s1", "001010000000001", "192.0.2.30", "10.45.0.2", "ims")
+	r.MediaCall(1, false) // quiet: nothing
+	r.MediaCall(9, true)  // no such tunnel: nothing
+	if p := r.Since(1, 100); len(p.Events) != 0 {
+		t.Fatalf("%+v", p.Events)
+	}
+	r.MediaCall(1, true)
+	*now = t0.Add(60 * time.Second)
+	r.MediaCall(1, true) // last media at +60 s
+	*now = t0.Add(65 * time.Second)
+	r.MediaCall(1, false) // 5 s quiet: still the call (a pause, DTX)
+	*now = t0.Add(70 * time.Second)
+	r.MediaCall(1, false) // 10 s quiet: ended at the last media
+	p := r.Since(1, 100)
+	if got := types(p); len(got) != 2 || got[0] != CallStart || got[1] != CallEnd {
+		t.Fatalf("types %v", got)
+	}
+	st, en := p.Events[0], p.Events[1]
+	if !st.Media || st.EBI != MediaEBI || st.QCI != 0 || !st.At.Equal(t0) {
+		t.Fatalf("start %+v", st)
+	}
+	if !en.Media || en.Cause != CallMediaEnd || *en.DurationS != 60 || !en.At.Equal(t0.Add(60*time.Second)) {
+		t.Fatalf("end %+v", en)
+	}
+
+	// a bearer call records no media call; a media call that a bearer takes over ends with cause bearer
+	r.CallStart("s1", 5, 1)
+	r.MediaCall(1, true)
+	r.CallEnd("s1", 5, CallPGW)
+	r.MediaCall(1, true)
+	r.CallStart("s1", 6, 1)
+	p = r.Since(3, 100)
+	if got := types(p); len(got) != 5 {
+		t.Fatalf("types %v", got)
+	}
+	if e := p.Events[3]; e.Type != CallEnd || !e.Media || e.Cause != CallBearer {
+		t.Fatalf("takeover end %+v", e)
+	}
+	if e := p.Events[4]; e.Type != CallStart || e.Media || e.EBI != 6 || e.QCI != 1 {
+		t.Fatalf("bearer start %+v", e)
+	}
+}

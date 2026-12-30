@@ -298,6 +298,7 @@ func (s *Server) ListenAndServe(ctx context.Context) error {
 
 	s.media = newMediaTracker(xfrm.SPICounters)
 	go s.media.run(ctx)
+	go s.mediaCallLoop(ctx)
 	go s.reaperLoop()
 	go s.halfOpenReaperLoop()
 	return nil

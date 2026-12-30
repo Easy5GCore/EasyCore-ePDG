@@ -125,3 +125,45 @@ func TestHistoryAddressReleaseReasonAndOpenCalls(t *testing.T) {
 		t.Fatalf("%+v", ev)
 	}
 }
+
+// A Wi-Fi call on the default bearer (no QCI 1 or 2 bearer: the IMS asked for no QoS on Wi-Fi) is a media call in
+// the history; a quiet tunnel records nothing.
+func TestHistoryMediaCall(t *testing.T) {
+	e := newAddrEnv(t)
+	srv := e.srv
+	rec := e.withHistory()
+	srv.qciFn = func(string) bool { return false }
+	call := e.addSA(t, addrA, "001010000000001", 0x2001)
+	quiet := e.addSA(t, addrA, "001010000000002", 0x2002)
+	srv.recordUp(call.sa, []byte{10, 45, 0, 1})
+	srv.recordUp(quiet.sa, []byte{10, 45, 0, 2})
+	counters := map[uint32]uint64{0x2001: 1000, 0x2101: 1000, 0x2002: 100, 0x2102: 100}
+	srv.media = newMediaTracker(func() (map[uint32]uint64, error) {
+		c := map[uint32]uint64{}
+		for k, v := range counters {
+			c[k] = v
+		}
+		return c, nil
+	})
+	base := time.Now().Add(-10 * time.Second)
+	srv.media.sample(base)
+	counters[0x2001], counters[0x2101] = 41000, 41000 // 32 kbit/s each way over 10 s
+	counters[0x2002], counters[0x2102] = 120, 120
+	srv.media.sample(base.Add(10 * time.Second))
+	srv.mediaCalls()
+	ev := lastTwo(t, rec, 2)
+	if len(ev) != 1 || ev[0].Type != events.CallStart || !ev[0].Media || ev[0].EBI != events.MediaEBI || ev[0].IMSI != "001010000000001" || ev[0].Address != addrA {
+		t.Fatalf("media call start: %+v", ev)
+	}
+	// still talking: nothing new
+	srv.mediaCalls()
+	if ev := lastTwo(t, rec, 3); len(ev) != 0 {
+		t.Fatalf("a second start: %+v", ev)
+	}
+	// the tunnel ends with the call open: the call ends with it
+	srv.recordDown(call.sa, "ike_delete_by_ue")
+	ev = lastTwo(t, rec, 3)
+	if len(ev) != 2 || ev[0].Type != events.CallEnd || !ev[0].Media || ev[0].Cause != events.CallTunnelDown || ev[1].Type != events.TunnelDown {
+		t.Fatalf("end with the tunnel: %+v", ev)
+	}
+}

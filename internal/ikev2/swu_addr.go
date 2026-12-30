@@ -23,6 +23,14 @@ const (
 	mediaKeep        = 130 * time.Second
 )
 
+// A media call (events.MediaCall): ESP traffic of the tunnel's SAs above mediaCallBps over the last mediaCallWindow.
+// Voice is 20 to 80 kbit/s each way with the ESP overhead, IMS signalling and keep-alives far below; the rate is the
+// API's default rtp_bps, which the HA controller's call protection uses too.
+const (
+	mediaCallBps    = 8000
+	mediaCallWindow = 10 * time.Second
+)
+
 type mediaSample struct {
 	t time.Time
 	b uint64
@@ -132,6 +140,10 @@ type SWuSA struct {
 	ActiveMedia bool      // ESP traffic above the threshold in the quiet window
 }
 
+// InCall: a QCI 1 or 2 bearer, or voice media on the default bearer (Wi-Fi calls get no dedicated bearer when the
+// IMS asks for no QoS on Wi-Fi).
+func (e SWuSA) InCall() bool { return e.Call || e.ActiveMedia }
+
 // SWuAddress is what one SWu listen address carries now.
 type SWuAddress struct {
 	Address     string
@@ -139,7 +151,7 @@ type SWuAddress struct {
 	Accepting   bool
 	IKESAs      int
 	Sessions    int
-	Calls       int
+	Calls       int // IKE SAs in a call (SWuSA.InCall)
 	ActiveMedia int
 	Linked      []string // other addresses with an IKE SA of the same IMSI
 	InitDropped uint64   // IKE_SA_INITs dropped while not accepting
@@ -283,6 +295,32 @@ func (s *Server) SWuSAs(quiet time.Duration, rtpBps uint64) []SWuSA {
 	return out
 }
 
+// mediaCallLoop tells the history which tunnels carry voice media (events.Recorder.MediaCall), right after each
+// sample of the ESP counters.
+func (s *Server) mediaCallLoop(ctx context.Context) {
+	tk := time.NewTicker(mediaSampleEvery)
+	defer tk.Stop()
+	for {
+		select {
+		case <-ctx.Done():
+			return
+		case <-tk.C:
+		}
+		s.mediaCalls()
+	}
+}
+
+func (s *Server) mediaCalls() {
+	if s.rec == nil {
+		return
+	}
+	for _, e := range s.SWuSAs(mediaCallWindow, mediaCallBps) {
+		if e.SessionID != "" {
+			s.rec.MediaCall(e.SPII, e.ActiveMedia && !e.Call)
+		}
+	}
+}
+
 // saAddress is the SWu address of the SA: its listener's, else its local IP. Both are set when the SA is made and
 // never change, so they are read without sa.mu.
 func saAddress(sa *ikeSA) string {
@@ -320,7 +358,7 @@ func (s *Server) SWuAddresses(quiet time.Duration, rtpBps uint64) []SWuAddress {
 			if e.SessionID != "" {
 				a.Sessions++
 			}
-			if e.Call {
+			if e.InCall() {
 				a.Calls++
 			}
 			if e.ActiveMedia {

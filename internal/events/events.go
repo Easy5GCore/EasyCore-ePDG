@@ -1,5 +1,6 @@
 // Package events is the ePDG's in-memory history of tunnels and calls (EasyCore active-active): which node served
-// which subscriber on which SWu address, and when a call (a dedicated bearer with QCI 1 or 2) ran. It feeds
+// which subscriber on which SWu address, and when a call ran: a dedicated bearer with QCI 1 or 2, or, on a tunnel
+// without one, voice media found by its ESP rate (MediaCall). It feeds
 // GET /api/v1/events; EasyManager pulls it and stores it.
 //
 // Recording never blocks the data path: the ring is a fixed array under a mutex held for a few assignments, and a
@@ -37,7 +38,17 @@ const (
 const (
 	CallPGW        = "pgw"         // the PGW deleted the dedicated bearer
 	CallTunnelDown = "tunnel_down" // the tunnel went down with the call open
+	CallMediaEnd   = "media_end"   // a media call: its ESP traffic stopped
+	CallBearer     = "bearer"      // a media call: a dedicated bearer took it over (a call of its own from then on)
 )
+
+// MediaEBI is the EBI of a media call: a call found by its ESP rate on a tunnel with no QCI 1 or 2 bearer (the IMS
+// asked for no QoS on Wi-Fi, so all of it runs on the default bearer). EBIs of real bearers are 5 to 15.
+const MediaEBI uint8 = 0
+
+// MediaCallGap is how long a media call's traffic must stay below the rate before the call ends; its end is the
+// last time the traffic was seen.
+const MediaCallGap = 10 * time.Second
 
 // Event is one history record. Fields not used by a type are omitted.
 type Event struct {
@@ -51,6 +62,7 @@ type Event struct {
 	APN       string    `json:"apn,omitempty"`
 	EBI       uint8     `json:"ebi,omitempty"`
 	QCI       uint8     `json:"qci,omitempty"`
+	Media     bool      `json:"media,omitempty" doc:"a call found by its ESP media rate on a tunnel without a QCI 1 or 2 bearer (EBI 0, no QCI)"`
 	Cause     string    `json:"cause,omitempty"`
 	DurationS *int64    `json:"duration_s,omitempty"`
 }
@@ -68,10 +80,12 @@ type tunnel struct {
 	sessionID                 string
 	since                     time.Time
 	calls                     map[uint8]call
+	mediaSeen                 time.Time // the last time MediaCall saw media (open media call only)
 }
 
 type call struct {
 	qci   uint8
+	media bool
 	since time.Time
 }
 
@@ -107,7 +121,10 @@ func New(size int, node string) *Recorder {
 }
 
 func (r *Recorder) add(e Event) {
-	e.Seq, e.At, e.Node = r.next, r.now().UTC(), r.node
+	if e.At.IsZero() {
+		e.At = r.now()
+	}
+	e.Seq, e.At, e.Node = r.next, e.At.UTC(), r.node
 	r.buf[(r.next-1)%uint64(len(r.buf))] = e
 	r.next++
 }
@@ -146,7 +163,7 @@ func (r *Recorder) TunnelDown(key uint64, cause string) {
 	}
 	now := r.now()
 	for ebi, c := range t.calls {
-		r.add(Event{Type: CallEnd, IMSI: t.imsi, Address: t.address, InnerIP: t.inner, APN: t.apn, EBI: ebi, QCI: c.qci, Cause: CallTunnelDown, DurationS: secs(c.since, now)})
+		r.add(Event{Type: CallEnd, IMSI: t.imsi, Address: t.address, InnerIP: t.inner, APN: t.apn, EBI: ebi, QCI: c.qci, Media: c.media, Cause: CallTunnelDown, DurationS: secs(c.since, now)})
 	}
 	r.add(Event{Type: TunnelDown, IMSI: t.imsi, Address: t.address, InnerIP: t.inner, APN: t.apn, Cause: cause, DurationS: secs(t.since, now)})
 	delete(r.tunnels, key)
@@ -170,8 +187,44 @@ func (r *Recorder) CallStart(sessionID string, ebi, qci uint8) {
 	if _, open := t.calls[ebi]; open {
 		return
 	}
-	t.calls[ebi] = call{qci: qci, since: r.now()}
+	now := r.now()
+	if m, open := t.calls[MediaEBI]; open && m.media {
+		// the media call becomes this bearer's call
+		r.add(Event{Type: CallEnd, IMSI: t.imsi, Address: t.address, InnerIP: t.inner, APN: t.apn, EBI: MediaEBI, Media: true, Cause: CallBearer, DurationS: secs(m.since, now)})
+		delete(t.calls, MediaEBI)
+	}
+	t.calls[ebi] = call{qci: qci, since: now}
 	r.add(Event{Type: CallStart, IMSI: t.imsi, Address: t.address, InnerIP: t.inner, APN: t.apn, EBI: ebi, QCI: qci})
+}
+
+// MediaCall reports whether the tunnel (key: the IKE initiator SPI) carries voice media now, judged by its ESP
+// rate. A tunnel with media and no open call opens a media call; one whose media stayed away for MediaCallGap
+// closes it, at the last time the media was seen. A tunnel with a bearer call records nothing (the bearer is the
+// call).
+func (r *Recorder) MediaCall(key uint64, active bool) {
+	if r == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	t := r.tunnels[key]
+	if t == nil {
+		return
+	}
+	now := r.now()
+	m, open := t.calls[MediaEBI]
+	open = open && m.media
+	switch {
+	case active && open:
+		t.mediaSeen = now
+	case active && len(t.calls) == 0:
+		t.calls[MediaEBI] = call{media: true, since: now}
+		t.mediaSeen = now
+		r.add(Event{Type: CallStart, IMSI: t.imsi, Address: t.address, InnerIP: t.inner, APN: t.apn, EBI: MediaEBI, Media: true})
+	case !active && open && now.Sub(t.mediaSeen) >= MediaCallGap:
+		delete(t.calls, MediaEBI)
+		r.add(Event{At: t.mediaSeen, Type: CallEnd, IMSI: t.imsi, Address: t.address, InnerIP: t.inner, APN: t.apn, EBI: MediaEBI, Media: true, Cause: CallMediaEnd, DurationS: secs(m.since, t.mediaSeen)})
+	}
 }
 
 // CallEnd records the end of an open call (the PGW deleted its bearer).
