@@ -157,3 +157,15 @@ func TestClassifyAndMask(t *testing.T) {
 		t.Errorf("not masked: %q", m)
 	}
 }
+
+func TestControllerCostsAreNoHandEdit(t *testing.T) {
+	base := "interface ens19\n ip ospf cost 7\nexit\n!\ninterface svc0\n ip ospf passive\n ip ospf cost 65535\nexit\n!\ninterface swu0\n ip ospf passive\nexit\n"
+	live := "interface ens19\n ip ospf cost 7\nexit\n!\ninterface svc0\n ip ospf passive\n ip ospf cost 11\nexit\n!\ninterface swu0\n ip ospf passive\n ip ospf cost 59882\nexit\n"
+	if string(withoutControllerCosts([]byte(base))) != string(withoutControllerCosts([]byte(live))) {
+		t.Fatalf("the controller's costs count as an edit:\n%s", withoutControllerCosts([]byte(live)))
+	}
+	edited := strings.Replace(live, " ip ospf cost 7", " ip ospf cost 8", 1)
+	if string(withoutControllerCosts([]byte(base))) == string(withoutControllerCosts([]byte(edited))) {
+		t.Fatal("a cost on the transit interface is the owner's edit, not the controller's")
+	}
+}

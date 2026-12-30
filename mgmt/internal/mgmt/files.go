@@ -10,6 +10,7 @@ package mgmt
 // confirm of a network change (settings apply) or the OS settings. Their kept .new files can be discarded, not adopted.
 
 import (
+	"bytes"
 	"net/http"
 	"os"
 	"path/filepath"
@@ -126,6 +127,29 @@ func (s *Server) cleanTarget(raw string) string {
 	return ""
 }
 
+// reControllerCostIf: the interfaces whose "ip ospf cost" line the HA controller writes in frr.conf (the floating
+// svc0, and in dual-active each bucket's swu<i>).
+var reControllerCostIf = regexp.MustCompile(`^interface (svc0|swu[0-9]+)$`)
+
+// withoutControllerCosts is frr.conf without the HA controller's cost lines.
+func withoutControllerCosts(b []byte) []byte {
+	var out bytes.Buffer
+	in := false
+	for _, l := range strings.SplitAfter(string(b), "\n") {
+		t := strings.TrimRight(l, "\n")
+		switch {
+		case reControllerCostIf.MatchString(t):
+			in = true
+		case t == "exit":
+			in = false
+		case in && strings.HasPrefix(t, " ip ospf cost "):
+			continue
+		}
+		out.WriteString(l)
+	}
+	return out.Bytes()
+}
+
 func (s *Server) fileInfo(target string) FileInfo {
 	spec, _ := s.classify(target)
 	fi := FileInfo{Path: target, Kind: spec.kind, Language: spec.language, Applies: spec.applies}
@@ -144,6 +168,9 @@ func (s *Server) fileInfo(target string) FileInfo {
 	case !fi.Exists:
 		fi.State = "missing"
 	case sha(base) == fi.SHA256:
+		fi.State = "in_sync"
+	case target == "/etc/frr/frr.conf" && bytes.Equal(withoutControllerCosts(base), withoutControllerCosts(live)):
+		// the HA controller's OSPF cost lines are its own state, not a hand edit (network.sh carries them over)
 		fi.State = "in_sync"
 	default:
 		fi.State = "hand_edited"

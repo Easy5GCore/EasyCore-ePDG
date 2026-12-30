@@ -225,7 +225,10 @@ if [ "$HA" = 1 ] && [ -r "$OLD_FRR" ]; then
 	if [ "$carried" = 1 ]; then
 		BASEF=$PREFIX/.base/etc/frr/frr.conf
 		if [ "$DRY" = 0 ] && [ -e "$BASEF" ]; then
-			awk -v l="svc0 ${SWU_IFS[*]-}" 'BEGIN{n=split(l,a," ");for(k=1;k<=n;k++)w["interface " a[k]]=1} w[$0]{i=1} /^exit/{i=0} !(i&&/^ ip ospf cost /)' "$OLD_FRR" | cmp -s - "$BASEF" && cp "$OLD_FRR" "$BASEF"
+			# The controller's cost lines are no edit: compare the live file and the base without them on both sides (the
+			# base kept the costs of its day), and if nothing else differs the live file becomes the base.
+			nocost() { awk -v l="svc0 ${SWU_IFS[*]-}" 'BEGIN{n=split(l,a," ");for(k=1;k<=n;k++)w["interface " a[k]]=1} w[$0]{i=1} /^exit/{i=0} !(i&&/^ ip ospf cost /)' "$1"; }
+			cmp -s <(nocost "$OLD_FRR") <(nocost "$BASEF") && cp "$OLD_FRR" "$BASEF"
 		fi
 	fi
 fi
