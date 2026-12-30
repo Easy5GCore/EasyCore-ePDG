@@ -619,6 +619,9 @@ type applyIn struct {
 	// differently (an FRR timer, a networkd option). network.sh writes only what differs and restarts FRR
 	// only when frr.conf changed. The settings are the same, so there is nothing to confirm or revert.
 	Network bool `json:"network"`
+	// Force: on a dual-active pair node a network change that restarts FRR drains the node first (its buckets move to
+	// the peer, call-free); Force drains although calls are up on them.
+	Force bool `json:"force"`
 }
 
 func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, _ *Owner) {
@@ -663,7 +666,7 @@ func (s *Server) applySettings(w http.ResponseWriter, r *http.Request, _ *Owner)
 		title = "Show what applying the site settings would change"
 	}
 	j, err := s.jobs.Submit("settings.apply", title, func(ctx context.Context, jc *JobCtx) error {
-		return s.doApply(ctx, jc, raw, appliedRaw, ha, netChanged, in.Network, in.DryRun, confirm, in.Restart)
+		return s.doApply(ctx, jc, raw, appliedRaw, ha, netChanged, in.Network, in.DryRun, confirm, true, in.Force, in.Restart)
 	})
 	if err != nil {
 		s.problem(w, 429, "busy", err.Error())
@@ -739,6 +742,34 @@ func (s *Server) kitCmd(script string, ha bool, extra ...string) Cmd {
 	return Cmd{Name: s.cfg.deploy(script), Args: args, Managed: true}
 }
 
+// networkDrained runs network.sh; on a dual-active pair node whose network files change (FRR restarts, the OSPF
+// adjacency drops for a few seconds and the peer would take this node's buckets as unrouted) it drains the node first,
+// and hands its buckets back after.
+func (s *Server) networkDrained(ctx context.Context, jc *JobCtx, ha, dry, force bool, net func() error) error {
+	if !ha || dry || s.dualNode() == "" {
+		return net()
+	}
+	cctx, cancel := context.WithTimeout(ctx, 2*time.Minute)
+	defer cancel()
+	r, err := s.run.Run(cctx, s.kitCmd("network.sh", ha, "--dry-run"))
+	if err != nil {
+		return fmt.Errorf("network.sh --dry-run failed (exit %d): %s", r.ExitCode, tail(r.Output, 6))
+	}
+	var changed []string
+	for _, l := range strings.Split(r.Output, "\n") {
+		if f, ok := strings.CutPrefix(l, "differs: "); ok {
+			changed = append(changed, f)
+		} else if f, ok := strings.CutPrefix(l, "new: "); ok {
+			changed = append(changed, f)
+		}
+	}
+	if len(changed) == 0 {
+		return net()
+	}
+	jc.Logf("network.sh changes %s: FRR restarts and the OSPF adjacency drops for a few seconds, so this node is drained first", strings.Join(changed, ", "))
+	return s.drained(ctx, jc, "the network change", force, true, net)
+}
+
 func (s *Server) step(ctx context.Context, jc *JobCtx, title string, c Cmd) error {
 	jc.Logf("== %s", title)
 	c.Out = jc
@@ -749,7 +780,9 @@ func (s *Server) step(ctx context.Context, jc *JobCtx, title string, c Cmd) erro
 	return nil
 }
 
-func (s *Server) doApply(ctx context.Context, jc *JobCtx, siteRaw, prevApplied []byte, ha, netChanged, rerender, dry, confirm bool, restart []string) error {
+func (s *Server) doApply(ctx context.Context, jc *JobCtx, siteRaw, prevApplied []byte, ha, netChanged, rerender, dry, confirm, drain, force bool, restart []string) error {
+	// drain: a network change that restarts FRR on a dual-active node drains it first (POST /settings/apply; not the
+	// mode switch or the pair leave, whose own sequence moves the buckets)
 	var dryArg []string
 	if dry {
 		dryArg = []string{"--dry-run"}
@@ -760,7 +793,10 @@ func (s *Server) doApply(ctx context.Context, jc *JobCtx, siteRaw, prevApplied [
 		armed = true
 	}
 	if netChanged || rerender || dry {
-		if err := s.step(ctx, jc, "network.sh: the host network", s.kitCmd("network.sh", ha, dryArg...)); err != nil {
+		net := func() error {
+			return s.step(ctx, jc, "network.sh: the host network", s.kitCmd("network.sh", ha, dryArg...))
+		}
+		if err := s.networkDrained(ctx, jc, ha && drain, dry, force, net); err != nil {
 			return err
 		}
 	}

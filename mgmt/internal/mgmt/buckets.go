@@ -243,13 +243,28 @@ func (s *Server) epdgRestart(w http.ResponseWriter, r *http.Request, _ *Owner) {
 // calls are up on them, unless Force), and come back (undrain) when it finished. A failed upgrade leaves the node drained:
 // it is not serving anything while it is half done; POST /buckets/undrain {node} puts it back.
 func (s *Server) withDrain(ctx context.Context, jc *JobCtx, in upgradeIn, ha bool, f func() error) error {
-	site, _ := s.readSite()
-	if !ha || in.DryRun || site["EPDG_MODE"] != "dual-active" || !okNode(site["NODE_ID"]) {
+	if !ha || in.DryRun || s.dualNode() == "" {
 		return f()
 	}
-	node := site["NODE_ID"]
+	return s.drained(ctx, jc, "the upgrade", in.Force, false, f)
+}
+
+// dualNode is this node's letter when it is a dual-active pair node, else "".
+func (s *Server) dualNode() string {
+	site, _ := s.readSite()
+	if site["EPDG_MODE"] != "dual-active" || !okNode(site["NODE_ID"]) {
+		return ""
+	}
+	return site["NODE_ID"]
+}
+
+// drained runs f with this node drained: its buckets move to the peer first (refused while calls are up on them, unless
+// force), and the node is undrained when f succeeded. handBack then asks for this node's preferred buckets back at once
+// (else they come back with the auto hand-back after the hold-down). what names the work in the messages.
+func (s *Server) drained(ctx context.Context, jc *JobCtx, what string, force, handBack bool, f func() error) error {
+	node := s.dualNode()
 	args := []string{"bucket", "drain", "-node", node}
-	if in.Force {
+	if force {
 		args = append(args, "-force")
 	}
 	jc.Logf("== dual-active: draining this node's buckets (easycore-ha %s)", strings.Join(args, " "))
@@ -259,7 +274,7 @@ func (s *Server) withDrain(ctx context.Context, jc *JobCtx, in upgradeIn, ha boo
 	}
 	if acc, _ := m["accepted"].(bool); !acc {
 		reason, _ := m["reason"].(string)
-		return fmt.Errorf("the upgrade did not start: this node's buckets could not be drained: %s", reason)
+		return fmt.Errorf("%s did not start: this node's buckets could not be drained: %s", what, reason)
 	}
 	jc.SetResult("drained", node)
 	if err := f(); err != nil {
@@ -277,11 +292,11 @@ func (s *Server) withDrain(ctx context.Context, jc *JobCtx, in upgradeIn, ha boo
 			return fmt.Errorf("easycore-ha bucket undrain failed: %v: %s", err, tail(res.Output, 3))
 		}
 		if acc, _ := m["accepted"].(bool); acc {
-			return nil
+			break
 		}
 		reason, _ := m["reason"].(string)
 		if !strings.HasPrefix(reason, "busy") || !time.Now().Before(deadline) {
-			return fmt.Errorf("the upgrade finished but this node could not be undrained: %s", reason)
+			return fmt.Errorf("%s finished but this node could not be undrained: %s", what, reason)
 		}
 		jc.Logf("the controller is busy (%s): undraining again in %s", reason, undrainRetry)
 		select {
@@ -290,7 +305,38 @@ func (s *Server) withDrain(ctx context.Context, jc *JobCtx, in upgradeIn, ha boo
 		case <-time.After(undrainRetry):
 		}
 	}
+	if !handBack {
+		return nil
+	}
+	// The node's OSPF adjacency and its serving check come back after an FRR restart: the hand-back is refused until
+	// then, so it is asked again (call-free moves; a bucket with a call waits for the auto hand-back).
+	deadline = time.Now().Add(handBackWait)
+	for {
+		m, _, _ := s.ctl(ctx, 2*time.Minute, nil, "bucket", "handback", "-json")
+		acc, _ := m["accepted"].(bool)
+		reason, _ := m["reason"].(string)
+		if acc {
+			jc.Logf("== dual-active: this node's buckets are handed back")
+			return nil
+		}
+		if !time.Now().Before(deadline) {
+			jc.Logf("the hand-back was refused (%s): this node's buckets come back with the auto hand-back, or POST /api/v1/buckets/handback", reason)
+			return nil
+		}
+		jc.Logf("the hand-back was refused (%s): asking again in %s", reason, handBackRetry)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(handBackRetry):
+		}
+	}
 }
+
+// The hand-back after a drained network change: asked again every handBackRetry for handBackWait.
+var (
+	handBackRetry = 10 * time.Second
+	handBackWait  = 3 * time.Minute
+)
 
 // The undrain after an upgrade: asked again every undrainRetry while the controller is busy, for undrainWait.
 var (
@@ -447,7 +493,7 @@ func (s *Server) doMode(ctx context.Context, jc *JobCtx, in modeIn, cur map[stri
 	}
 	site, _ := parseSite(string(raw))
 	prev, net := s.applyPlan(site)
-	if err := s.doApply(ctx, jc, raw, prev, true, net, true, false, false, nil); err != nil {
+	if err := s.doApply(ctx, jc, raw, prev, true, net, true, false, false, false, false, nil); err != nil {
 		return err
 	}
 	// 4. the controller reads its new file (render has settled the units)

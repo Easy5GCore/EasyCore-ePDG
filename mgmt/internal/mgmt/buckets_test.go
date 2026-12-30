@@ -921,3 +921,83 @@ func TestUpgradeUndrainWaitsForABusyController(t *testing.T) {
 		t.Fatalf("other refusal: %v", err)
 	}
 }
+
+// A network change that restarts FRR on a dual-active node (BFD turned on, a timer) drains the node first, so the
+// peer never takes its buckets as unrouted while the OSPF adjacency is down, and hands them back after.
+func TestApplyNetworkChangeDrainsADualActiveNode(t *testing.T) {
+	defer func(r, w time.Duration) { handBackRetry, handBackWait = r, w }(handBackRetry, handBackWait)
+	handBackRetry, handBackWait = time.Millisecond, time.Minute
+	apply := func(e *env, tok string, in applyIn) Job {
+		t.Helper()
+		c, b := e.do(t, "POST", "/api/v1/settings/apply", tok, in)
+		var a struct {
+			JobID string `json:"job_id"`
+		}
+		_ = json.Unmarshal(b, &a)
+		if c != 202 {
+			t.Fatalf("apply: %d %s", c, b)
+		}
+		return waitJob(t, e, tok, a.JobID)
+	}
+	setup := func(dryOut string) (*env, string) {
+		e := newEnv(t)
+		tok := e.claim(t)
+		e.pairSite(t, dualSite...)
+		e.run.answer["easycore-ha status -json"] = `{"role":"active"}`
+		e.run.answer[e.s.cfg.deploy("network.sh")+" --site "+e.s.cfg.Site+" --ha --dry-run"] = dryOut
+		e.run.answer["easycore-ha bucket drain -node a"] = okAnswer
+		e.run.answer["easycore-ha bucket undrain -node a -json"] = okAnswer
+		return e, tok
+	}
+	order := func(e *env, subs ...string) bool {
+		e.run.mu.Lock()
+		defer e.run.mu.Unlock()
+		i := 0
+		for _, c := range e.run.calls {
+			if i < len(subs) && strings.Contains(c.Name+" "+strings.Join(c.Args, " "), subs[i]) {
+				i++
+			}
+		}
+		return i == len(subs)
+	}
+
+	// frr.conf differs: drain, network.sh, undrain, then the hand-back (refused once while OSPF comes back)
+	e, tok := setup("same: /etc/systemd/network/20-ens19.network\ndiffers: /etc/frr/frr.conf\n  -x\n  +y\n")
+	e.run.queue = map[string][]string{"easycore-ha bucket handback -json": {`{"accepted":false,"reason":"not serving yet"}`}}
+	e.run.answer["easycore-ha bucket handback -json"] = okAnswer
+	j := apply(e, tok, applyIn{Network: true, ConfirmNetwork: boolp(false)})
+	if j.State != JobDone || !order(e, "bucket drain -node a -json", "network.sh --site", "bucket undrain -node a", "bucket handback", "bucket handback", "install.sh --site") {
+		t.Fatalf("drained apply: %s %s %v", j.State, j.Error, j.Log)
+	}
+	if e.ran("bucket drain -node a -force") {
+		t.Fatal("drained with force unasked")
+	}
+
+	// nothing changes: no drain
+	e, tok = setup("same: /etc/frr/frr.conf\n")
+	if j := apply(e, tok, applyIn{Network: true, ConfirmNetwork: boolp(false)}); j.State != JobDone || e.ran("bucket drain") || !e.ran("network.sh --site") {
+		t.Fatalf("no change: %s %s", j.State, j.Error)
+	}
+
+	// calls up: the drain is refused, network.sh does not run, the job fails; force drains anyway
+	e, tok = setup("differs: /etc/frr/frr.conf\n")
+	e.run.answer["easycore-ha bucket drain -node a"] = `{"accepted":false,"reason":"calls are up on 203.0.113.14"}`
+	j = apply(e, tok, applyIn{Network: true, ConfirmNetwork: boolp(false)})
+	if j.State != JobFailed || !strings.Contains(j.Error, "calls are up") || e.ranCount("network.sh --site "+e.s.cfg.Site+" --ha") != 1 {
+		t.Fatalf("refused drain: %s %s (network.sh runs %d)", j.State, j.Error, e.ranCount("network.sh --site "+e.s.cfg.Site+" --ha"))
+	}
+	e.run.answer["easycore-ha bucket drain -node a"] = okAnswer
+	e.run.answer["easycore-ha bucket handback -json"] = okAnswer
+	if j := apply(e, tok, applyIn{Network: true, Force: true, ConfirmNetwork: boolp(false)}); j.State != JobDone || !e.ran("bucket drain -node a -force -json") {
+		t.Fatalf("force: %s %s", j.State, j.Error)
+	}
+
+	// active-standby: never drains
+	e2 := newEnv(t)
+	tok2 := e2.claim(t)
+	e2.pairSite(t)
+	e2.run.answer["easycore-ha status -json"] = `{"role":"active"}`
+	if j := apply(e2, tok2, applyIn{Network: true, ConfirmNetwork: boolp(false)}); j.State != JobDone || e2.ran("--dry-run") || e2.ran("bucket drain") {
+		t.Fatalf("active-standby: %s %s", j.State, j.Error)
+	}
+}
