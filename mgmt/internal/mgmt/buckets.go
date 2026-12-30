@@ -267,16 +267,36 @@ func (s *Server) withDrain(ctx context.Context, jc *JobCtx, in upgradeIn, ha boo
 		return err
 	}
 	jc.Logf("== dual-active: undraining this node")
-	m, res, err = s.ctl(ctx, 2*time.Minute, nil, "bucket", "undrain", "-node", node, "-json")
-	if m == nil {
-		return fmt.Errorf("easycore-ha bucket undrain failed: %v: %s", err, tail(res.Output, 3))
-	}
-	if acc, _ := m["accepted"].(bool); !acc {
+	// The new files make the controller restart the serving daemon (a drained restart, "restart (files changed)"),
+	// and it refuses other commands as busy while that runs: wait for it (the lab, 2026-12-30: the undrain came
+	// seconds after the upgrade and was refused, and the node stayed drained).
+	deadline := time.Now().Add(undrainWait)
+	for {
+		m, res, err = s.ctl(ctx, 2*time.Minute, nil, "bucket", "undrain", "-node", node, "-json")
+		if m == nil {
+			return fmt.Errorf("easycore-ha bucket undrain failed: %v: %s", err, tail(res.Output, 3))
+		}
+		if acc, _ := m["accepted"].(bool); acc {
+			return nil
+		}
 		reason, _ := m["reason"].(string)
-		return fmt.Errorf("the upgrade finished but this node could not be undrained: %s", reason)
+		if !strings.HasPrefix(reason, "busy") || !time.Now().Before(deadline) {
+			return fmt.Errorf("the upgrade finished but this node could not be undrained: %s", reason)
+		}
+		jc.Logf("the controller is busy (%s): undraining again in %s", reason, undrainRetry)
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(undrainRetry):
+		}
 	}
-	return nil
 }
+
+// The undrain after an upgrade: asked again every undrainRetry while the controller is busy, for undrainWait.
+var (
+	undrainRetry = 5 * time.Second
+	undrainWait  = 5 * time.Minute
+)
 
 // ---- the mode switch (this node's part)
 

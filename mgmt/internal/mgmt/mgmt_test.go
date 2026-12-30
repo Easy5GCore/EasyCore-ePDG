@@ -30,7 +30,9 @@ type fakeRunner struct {
 	calls []Cmd
 	// answer maps "name arg0 arg1.." prefixes to output
 	answer map[string]string
-	fail   map[string]bool
+	// queue: outputs given once each, in order, before answer (the same prefix match)
+	queue map[string][]string
+	fail  map[string]bool
 }
 
 func (f *fakeRunner) Run(ctx context.Context, c Cmd) (Result, error) {
@@ -38,6 +40,18 @@ func (f *fakeRunner) Run(ctx context.Context, c Cmd) (Result, error) {
 	f.calls = append(f.calls, c)
 	f.mu.Unlock()
 	key := c.Name + " " + strings.Join(c.Args, " ")
+	f.mu.Lock()
+	for p, q := range f.queue {
+		if strings.HasPrefix(key, p) && len(q) > 0 {
+			f.queue[p] = q[1:]
+			f.mu.Unlock()
+			if c.Out != nil {
+				_, _ = io.WriteString(c.Out, q[0])
+			}
+			return Result{Output: q[0]}, nil
+		}
+	}
+	f.mu.Unlock()
 	for p, o := range f.answer {
 		if strings.HasPrefix(key, p) {
 			if c.Out != nil {

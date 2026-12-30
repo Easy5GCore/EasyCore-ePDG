@@ -892,3 +892,32 @@ func TestTheFirewallBaseKeepsSWmOpenFromTheNodeLoopbacks(t *testing.T) {
 		}
 	}
 }
+
+// The new files make the controller run a drained restart of the serving daemon right after the upgrade; it refuses
+// the undrain as busy meanwhile: the undrain is asked again until it is taken (the lab, 2026-12-30).
+func TestUpgradeUndrainWaitsForABusyController(t *testing.T) {
+	defer func(r, w time.Duration) { undrainRetry, undrainWait = r, w }(undrainRetry, undrainWait)
+	undrainRetry, undrainWait = time.Millisecond, time.Minute
+	e := newEnv(t)
+	e.claim(t)
+	e.pairSite(t, dualSite...)
+	jc := &JobCtx{m: e.s.jobs, j: &Job{ID: "x"}}
+	e.s.jobs.byID["x"] = jc.j
+	e.run.answer["easycore-ha bucket drain -node a -json"] = okAnswer
+	busy := `{"accepted":false,"reason":"busy: restart (files changed) in progress"}`
+	e.run.queue = map[string][]string{"easycore-ha bucket undrain -node a -json": {busy, busy}}
+	e.run.answer["easycore-ha bucket undrain -node a -json"] = okAnswer
+	if err := e.s.withDrain(context.Background(), jc, upgradeIn{}, true, func() error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	if n := e.ranCount("bucket undrain"); n != 3 {
+		t.Fatalf("undrain asked %d times, want 3", n)
+	}
+	// any other refusal ends it at once
+	e.run.queue = map[string][]string{"easycore-ha bucket undrain -node a -json": {`{"accepted":false,"reason":"not dual-active"}`}}
+	before := e.ranCount("bucket undrain")
+	if err := e.s.withDrain(context.Background(), jc, upgradeIn{}, true, func() error { return nil }); err == nil ||
+		!strings.Contains(err.Error(), "not dual-active") || e.ranCount("bucket undrain") != before+1 {
+		t.Fatalf("other refusal: %v", err)
+	}
+}
