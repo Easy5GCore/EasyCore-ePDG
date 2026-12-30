@@ -332,6 +332,8 @@ restart_counter: $(if [ "$S2B_SOURCE" = node ]; then echo '""'; else echo /var/l
 sync:
   paths: [/etc/default/easycore-epdg, $PREFIX/compose.yml, $PREFIX/compose.ha.yml]
   trees: [$PREFIX/epdg, $PREFIX/aaa, $PREFIX/certs]
+  # install.sh writes it: while the two nodes run different kit releases (a rolling upgrade), nothing is copied
+  release_file: /var/lib/epdg/state/kit-release
 wait: 60s
 X
 }
@@ -411,6 +413,8 @@ X
 sync:
   paths: [/etc/default/easycore-epdg, $PREFIX/compose.yml, $PREFIX/compose.aa.yml]
   trees: [$PREFIX/aaa, $PREFIX/certs]
+  # install.sh writes it: while the two nodes run different kit releases (a rolling upgrade), nothing is copied
+  release_file: /var/lib/epdg/state/kit-release
 wait: 60s
 X
 }

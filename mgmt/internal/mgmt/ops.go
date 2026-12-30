@@ -931,10 +931,33 @@ func (s *Server) doUpgrade(ctx context.Context, jc *JobCtx, in upgradeIn, ha boo
 			return err
 		}
 	}
+	kept := s.keptAfterUpgrade(jc, sum)
 	// the API itself: reinstalled detached, because installing restarts this process
 	if _, err := os.Stat(s.cfg.deploy("api.sh")); err == nil {
 		jc.Logf("== api.sh install (detached: this API restarts)")
 		_, _ = s.run.Run(ctx, Cmd{Name: "systemd-run", Args: []string{"--on-active=3", "--unit=easycore-epdg-api-upgrade", s.cfg.deploy("api.sh"), "install"}, Managed: true})
 	}
-	return nil
+	return kept
+}
+
+var reComposeImage = regexp.MustCompile(`(?m)^\s*image:\s*easycore-epdg:(\S+)\s*$`)
+
+// keptAfterUpgrade fails an upgrade that wrote the kit but left the ePDG on another image: compose.yml was kept as a
+// hand edit (its new version waits as compose.yml.new), so the node would report the new kit and run the old ePDG.
+// Other kept files are listed in the job's log.
+func (s *Server) keptAfterUpgrade(jc *JobCtx, commit string) error {
+	if kept := s.renderedConflicts(); len(kept) > 0 {
+		jc.Logf("kept as hand edits (the new versions wait next to them as .new; adopt or discard them under Files): %s", strings.Join(kept, ", "))
+	}
+	compose := filepath.Join(s.cfg.Prefix, "compose.yml")
+	b, err := os.ReadFile(compose)
+	if err != nil || len(commit) < 12 {
+		return nil
+	}
+	m := reComposeImage.FindSubmatch(b)
+	if m == nil || string(m[1]) == commit[:12] {
+		return nil
+	}
+	return fmt.Errorf("the kit is at %s, but %s still names easycore-epdg:%s, not easycore-epdg:%s: it was kept as a hand edit and the new version is %s.new. Adopt or discard it under Files (POST /api/v1/settings/kept%s), then restart the ePDG (POST /api/v1/epdg/restart)",
+		commit[:12], compose, m[1], commit[:12], compose, compose)
 }
