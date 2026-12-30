@@ -181,7 +181,10 @@ if [ "$HA" = 1 ] && [ -r /etc/frr/frr.conf ]; then
 		mv "$ST/frr.conf.c" "$ST/frr.conf"
 		BASEF=$PREFIX/.base/etc/frr/frr.conf
 		if [ "$DRY" = 0 ] && [ -e "$BASEF" ]; then
-			awk '/^interface svc0$/{i=1} /^exit/{i=0} !(i&&/^ ip ospf cost /)' /etc/frr/frr.conf | cmp -s - "$BASEF" && cp /etc/frr/frr.conf "$BASEF"
+			# The controller's cost line is no edit: compare the live file and the base without it on both sides (the
+			# base kept the cost of its day), and if nothing else differs the live file becomes the base.
+			nocost() { awk '/^interface svc0$/{i=1} /^exit/{i=0} !(i&&/^ ip ospf cost /)' "$1"; }
+			cmp -s <(nocost /etc/frr/frr.conf) <(nocost "$BASEF") && cp /etc/frr/frr.conf "$BASEF"
 		fi
 	fi
 fi
