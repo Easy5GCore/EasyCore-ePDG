@@ -66,6 +66,8 @@ restart_counter: /var/lib/epdg/state/restart-counter
 sync:
   paths: [/etc/default/easycore-epdg, /opt/epdg/compose.yml, /opt/epdg/compose.ha.yml]
   trees: [/opt/epdg/epdg, /opt/epdg/aaa, /opt/epdg/certs]
+  # install.sh writes it: while the two nodes run different kit releases (a rolling upgrade), nothing is copied
+  release_file: /var/lib/epdg/state/kit-release
 wait: 60s
 ### /etc/default/easycore-epdg
 # /etc/default/easycore-epdg: read by EasyCore-HA's epdg-aaa.service and epdg-main.service, and copied to
