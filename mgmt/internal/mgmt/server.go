@@ -20,16 +20,18 @@ import (
 
 // Server is the management API.
 type Server struct {
-	cfg     Config
-	run     Runner
-	jobs    *Jobs
-	audit   *Audit
-	log     *slog.Logger
-	claimMu sync.Mutex
-	rlMu    sync.Mutex
-	rl      map[string]bucket
-	netMu   sync.Mutex
-	pend    *pendingNet
+	// ctlSettle and ctlPoll time the wait after a controller restart (zero: the defaults; tests shorten them).
+	ctlSettle, ctlPoll time.Duration
+	cfg                Config
+	run                Runner
+	jobs               *Jobs
+	audit              *Audit
+	log                *slog.Logger
+	claimMu            sync.Mutex
+	rlMu               sync.Mutex
+	rl                 map[string]bucket
+	netMu              sync.Mutex
+	pend               *pendingNet
 	// probe replaces the TLS handshake with the peer (tests).
 	probe func(ctx context.Context, addr string) (string, error)
 	// reseed asks the HA controller for a re-seed (tests replace it).

@@ -99,18 +99,25 @@ func (s *Server) restartControllerJob(kind string) (*Job, error) {
 			return err
 		}
 		// wait up to 60 s for the new process to run the installed binary (and its config) and say it is not stale
+		settle, poll := controllerSettle, controllerPoll
+		if s.ctlSettle > 0 {
+			settle = s.ctlSettle
+		}
+		if s.ctlPoll > 0 {
+			poll = s.ctlPoll
+		}
 		var c ControllerState
-		for deadline := time.Now().Add(controllerSettle); ; {
+		for deadline := time.Now().Add(settle); ; {
 			if c = s.controllerState(ctx); c.Running && !c.Stale {
 				break
 			}
 			if time.Now().After(deadline) {
-				return fmt.Errorf("the controller restarted but is still not current after %s (running %v, stale %v %s)", controllerSettle, c.Running, c.Stale, c.StaleReason)
+				return fmt.Errorf("the controller restarted but is still not current after %s (running %v, stale %v %s)", settle, c.Running, c.Stale, c.StaleReason)
 			}
 			select {
 			case <-ctx.Done():
 				return ctx.Err()
-			case <-time.After(controllerPoll):
+			case <-time.After(poll):
 			}
 		}
 		jc.SetResult("running_version", c.RunningVersion)
@@ -119,7 +126,7 @@ func (s *Server) restartControllerJob(kind string) (*Job, error) {
 	})
 }
 
-var controllerSettle, controllerPoll = 60 * time.Second, 2 * time.Second
+const controllerSettle, controllerPoll = 60 * time.Second, 2 * time.Second
 
 // reconcileController restarts a stale controller on a standby node. It never touches the active node, and it
 // tries each stale process once (a failed restart does not repeat every 15 seconds): the next attempt is for a
