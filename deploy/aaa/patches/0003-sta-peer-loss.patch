@@ -1,0 +1,737 @@
+diff -ruN a/src/aaa_diameter_sta.erl b/src/aaa_diameter_sta.erl
+--- a/src/aaa_diameter_sta.erl	2026-12-31 00:26:13.386954509 +0000
++++ b/src/aaa_diameter_sta.erl	2026-12-31 00:31:49.832957438 +0000
+@@ -39,16 +39,26 @@
+ -include_lib("diameter/include/diameter_gen_base_rfc6733.hrl").
+ -include_lib("diameter_3gpp_ts29_273_sta.hrl").
+ -include("conv.hrl").
++-ifdef(TEST).
++-include_lib("eunit/include/eunit.hrl").
++-endif.
+ 
+ -record(sta_state, {
+ 	table_id, % ets table id
+-	tx_timeout :: non_neg_integer()
++	tx_timeout :: non_neg_integer(),
++	%% TWAG Diameter peers by lower-case Origin-Host: #{osi => Origin-State-Id of
++	%% its last connection | undefined, up => boolean(), timer => {Ref, TRef} | undefined}.
++	peers = #{} :: map(),
++	%% fun(OriginHost, Reason, At), Reason = restarted | hold_expired; default:
++	%% purge_peer_sessions/3. Replaced by the tests.
++	purge_fun :: fun((string(), atom(), integer()) -> term()) | undefined
+ }).
+ 
+ -export([start_link/0]).
+ -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
+ -export([code_change/3, format_status/1, terminate/2]).
+ -export([register_pending/3, cancel_pending/3]).
++-export([peer_up/3, peer_down/1]).
+ 
+ -export([rx_der_auth_request/4,
+ 	 rx_der_auth_compl_request/2,
+@@ -78,6 +88,8 @@
+ -define(ENV_DEFAULT_DIAMETER_WATCHDOG_TIMER_MS, 30000).
+ -define(ENV_DEFAULT_DIAMETER_WATCHDOG_CFG, [{okay, 3}, {suspect, 1}]).
+ -define(ENV_DEFAULT_DIAMETER_TRANSMIT_TIMER_MS, 10000).
++%% As the SWm hold: EasyCore-HA control failover, peer lost 3 s + confirm 6 s + promotion deadline 90 s.
++-define(ENV_DEFAULT_STA_PEER_HOLD_MS, 99000).
+ 
+ -define(STA_VENDOR_ID_3GPP, 10415).
+ -define(STA_VENDOR_ID_ETSI, 13019).
+@@ -120,6 +132,15 @@
+ cancel_pending(Imsi, Kind, Pid) ->
+ 	gen_server:call(?SERVER, {cancel_pending, Imsi, Kind, Pid}).
+ 
++%% A TWAG Diameter peer connected (OriginHost, Origin-State-Id: integer or
++%% undefined; At: erlang:monotonic_time() of the event) or its connection ended.
++%% Called from the Diameter callbacks, which must not block: only a cast.
++peer_up(OriginHost, OriginStateId, At) ->
++	gen_server:cast(?SERVER, {peer_up, OriginHost, OriginStateId, At}).
++
++peer_down(OriginHost) ->
++	gen_server:cast(?SERVER, {peer_down, OriginHost}).
++
+ %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+ % Tx over emulated STa wire:
+ %%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%%
+@@ -231,6 +252,36 @@
+ 	end,
+ 	{noreply, State};
+ 
++%% The STa session of a TWAG whose connection is gone is ended only if the TWAG
++%% restarted (its Origin-State-Id changed, RFC 6733 8.16: it lost its sessions)
++%% or stays away longer than sta_peer_hold_ms. A reconnect within the hold with
++%% the same Origin-State-Id, or without one, ends nothing.
++do_handle_cast({peer_up, OriginHost, OriginStateId, At}, State) ->
++	Key = peer_key(OriginHost),
++	Peers = State#sta_state.peers,
++	Prev = maps:get(Key, Peers, #{}),
++	cancel_hold_timer(Prev),
++	case {maps:get(osi, Prev, undefined), OriginStateId} of
++	{Old, New} when is_integer(Old), is_integer(New), Old =/= New ->
++		purge(State, OriginHost, restarted, At);
++	_ ->
++		ok
++	end,
++	Peer = #{osi => OriginStateId, up => true, timer => undefined},
++	{noreply, State#sta_state{peers = maps:put(Key, Peer, Peers)}};
++
++do_handle_cast({peer_down, OriginHost}, State) ->
++	Key = peer_key(OriginHost),
++	Peers = State#sta_state.peers,
++	case maps:get(Key, Peers, #{}) of
++	#{up := false} ->
++		{noreply, State};
++	Prev ->
++		Timer = start_hold_timer(OriginHost),
++		Peer = #{osi => maps:get(osi, Prev, undefined), up => false, timer => Timer},
++		{noreply, State#sta_state{peers = maps:put(Key, Peer, Peers)}}
++	end;
++
+ do_handle_cast(Info, S) ->
+ 	error_logger:error_report(["unknown handle_cast", {module, ?MODULE}, {info, aaa_log:safe(Info)}, {state, S}]),
+ 	{noreply, S}.
+@@ -238,6 +289,19 @@
+ handle_info(Info, State) ->
+ 	aaa_log:guard(fun() -> do_handle_info(Info, State) end).
+ 
++do_handle_info({peer_hold_expired, OriginHost, Ref}, State) ->
++	Key = peer_key(OriginHost),
++	Peers = State#sta_state.peers,
++	case maps:get(Key, Peers, #{}) of
++	#{up := false, timer := {Ref, _}} = Prev ->
++		purge(State, OriginHost, hold_expired, erlang:monotonic_time()),
++		%% the sessions are gone: nothing is left to compare a later Origin-State-Id with
++		Peer = Prev#{osi := undefined, timer := undefined},
++		{noreply, State#sta_state{peers = maps:put(Key, Peer, Peers)}};
++	_ -> %% the peer came back, or an older timer
++		{noreply, State}
++	end;
++
+ do_handle_info(Info, S) ->
+ 	error_logger:error_report(["unknown handle_info", {module, ?MODULE}, {info, aaa_log:safe(Info)}, {state, S}]),
+ 	{noreply, S}.
+@@ -300,9 +364,11 @@
+ format_status(Status) ->
+ 	aaa_log:format_status(Status).
+ 
++%% Unlike the other Diameter servers this one does not stop the Diameter service:
++%% that is shared with SWm, SWx and S6b, and STa may fail on its own (the TWAG
++%% side is the least proven); the service is stopped by vectorcore_aaa_diameter.
+ terminate(Reason, _S) ->
+ 	lager:info("terminating ~p with reason ~p~n", [?MODULE, aaa_log:crash_safe(Reason)]),
+-	diameter:stop_service(?SVC_NAME),
+ 	ok.
+ 
+ %% ------------------------------------------------------------------
+@@ -319,6 +385,169 @@
+ 		Fallback()
+ 	end.
+ 
++peer_key(OriginHost) when is_binary(OriginHost) -> peer_key(binary_to_list(OriginHost));
++peer_key(OriginHost) -> string:lowercase(OriginHost).
++
++%% sta_peer_hold_ms: 0 turns the purge after a hold off.
++hold_ms() ->
++	case application:get_env(?ENV_APP_NAME, sta_peer_hold_ms, ?ENV_DEFAULT_STA_PEER_HOLD_MS) of
++	Ms when is_integer(Ms), Ms >= 0 -> Ms;
++	_ -> ?ENV_DEFAULT_STA_PEER_HOLD_MS
++	end.
++
++start_hold_timer(OriginHost) ->
++	case hold_ms() of
++	0 ->
++		undefined;
++	Ms ->
++		Ref = make_ref(),
++		{Ref, erlang:send_after(Ms, self(), {peer_hold_expired, OriginHost, Ref})}
++	end.
++
++cancel_hold_timer(#{timer := {_Ref, TRef}}) -> erlang:cancel_timer(TRef), ok;
++cancel_hold_timer(_) -> ok.
++
++purge(#sta_state{purge_fun = undefined}, OriginHost, Reason, At) ->
++	purge_peer_sessions(OriginHost, Reason, At);
++purge(#sta_state{purge_fun = Fun}, OriginHost, Reason, At) ->
++	Fun(OriginHost, Reason, At).
++
++%% In a process of its own: the FSMs may take a while to answer (they hold the
++%% request while an SWx answer is pending), the peer tracker must not wait.
++purge_peer_sessions(OriginHost, Reason, At) ->
++	spawn(fun() ->
++		Ended = [N || Pid <- aaa_ue_fsm:all_pids(),
++			      {ok, N} <- [aaa_ue_fsm:purge_sta_sessions(Pid, OriginHost, At)]],
++		lager:notice("STa peer ~s lost (~s): ~p STa session(s) ended~n",
++			     [OriginHost, purge_reason_text(Reason), lists:sum(Ended)])
++	      end),
++	ok.
++
++purge_reason_text(restarted) -> "restarted";
++purge_reason_text(hold_expired) -> "hold expired".
++
+ diameter_call(Msg, State) ->
+ 	diameter:call(?SVC_NAME, ?APP_ALIAS, Msg, [{timeout, State#sta_state.tx_timeout},
+ 						   detach]).
++
++-ifdef(TEST).
++
++%% The peer tracker. The test process plays the gen_server: it is the one the
++%% hold timer messages go to, and the purge function reports to it.
++tracker() ->
++	Me = self(),
++	#sta_state{purge_fun = fun(Host, Reason, _At) -> Me ! {purged, Host, Reason} end}.
++
++with_hold(Ms, Fun) ->
++	application:set_env(?ENV_APP_NAME, sta_peer_hold_ms, Ms),
++	try Fun()
++	after application:unset_env(?ENV_APP_NAME, sta_peer_hold_ms)
++	end.
++
++cast(Msg, State) ->
++	{noreply, State1} = do_handle_cast(Msg, State),
++	State1.
++
++info(Msg, State) ->
++	{noreply, State1} = do_handle_info(Msg, State),
++	State1.
++
++no_purge() ->
++	no_purge_for(100).
++
++no_purge_for(Ms) ->
++	receive {purged, Host, Reason} -> {purged, Host, Reason} after Ms -> none end.
++
++up(Host, Osi, State) -> cast({peer_up, Host, Osi, erlang:monotonic_time()}, State).
++down(Host, State) -> cast({peer_down, Host}, State).
++
++%% waits for the hold timer message and hands it to the tracker
++expire(State) ->
++	receive {peer_hold_expired, _, _} = Msg -> info(Msg, State)
++	after 1000 -> error(no_hold_timer)
++	end.
++
++reconnect_within_hold_with_the_same_state_id_purges_nothing_test() ->
++	with_hold(5000, fun() ->
++		S0 = up("twag-a.example.net", 7, tracker()),
++		S1 = down("twag-a.example.net", S0),
++		_ = up("twag-a.example.net", 7, S1),
++		?assertEqual(none, no_purge())
++	end).
++
++reconnect_within_hold_without_a_state_id_purges_nothing_test() ->
++	with_hold(5000, fun() ->
++		[begin
++			S1 = down("twag-a.example.net", up("twag-a.example.net", Before, tracker())),
++			_ = up("twag-a.example.net", After, S1)
++		 end || {Before, After} <- [{undefined, undefined}, {undefined, 9}, {7, undefined}]],
++		?assertEqual(none, no_purge())
++	end).
++
++reconnect_with_another_state_id_purges_at_once_test() ->
++	with_hold(5000, fun() ->
++		S1 = down("twag-a.example.net", up("twag-a.example.net", 7, tracker())),
++		S2 = up("twag-a.example.net", 8, S1),
++		?assertEqual({purged, "twag-a.example.net", restarted}, no_purge()),
++		?assertEqual(none, no_purge()),
++		S3 = down("twag-a.example.net", S2),
++		_ = up("twag-a.example.net", 8, S3),
++		?assertEqual(none, no_purge())
++	end).
++
++no_reconnect_within_hold_purges_after_the_timer_test() ->
++	with_hold(30, fun() ->
++		S1 = down("twag-a.example.net", up("twag-a.example.net", 7, tracker())),
++		?assertEqual(none, no_purge_for(10)),
++		S2 = expire(S1),
++		?assertEqual({purged, "twag-a.example.net", hold_expired}, no_purge()),
++		_ = up("twag-a.example.net", 8, S2),
++		?assertEqual(none, no_purge())
++	end).
++
++hold_zero_turns_the_timer_purge_off_test() ->
++	with_hold(0, fun() ->
++		S1 = down("twag-a.example.net", up("twag-a.example.net", 7, tracker())),
++		?assertMatch(#{up := false, timer := undefined}, maps:get("twag-a.example.net", S1#sta_state.peers)),
++		receive {peer_hold_expired, _, _} -> error(timer_started) after 100 -> ok end,
++		?assertEqual(none, no_purge())
++	end).
++
++restart_is_found_with_the_hold_purge_off_test() ->
++	with_hold(0, fun() ->
++		S1 = down("twag-a.example.net", up("twag-a.example.net", 7, tracker())),
++		_ = up("twag-a.example.net", 8, S1),
++		?assertEqual({purged, "twag-a.example.net", restarted}, no_purge())
++	end).
++
++default_hold_is_the_failover_time_test() ->
++	application:unset_env(?ENV_APP_NAME, sta_peer_hold_ms),
++	?assertEqual(99000, hold_ms()),
++	with_hold(-5, fun() -> ?assertEqual(99000, hold_ms()) end),
++	with_hold(abc, fun() -> ?assertEqual(99000, hold_ms()) end),
++	with_hold(0, fun() -> ?assertEqual(0, hold_ms()) end).
++
++peers_are_tracked_independently_test() ->
++	with_hold(200, fun() ->
++		S0 = up("twag-b.example.net", 5, up("twag-a.example.net", 7, tracker())),
++		S1 = down("twag-a.example.net", S0),
++		S2 = down("twag-b.example.net", S1),
++		S3 = up("twag-b.example.net", 6, S2),
++		?assertEqual({purged, "twag-b.example.net", restarted}, no_purge()),
++		_ = expire(S3),
++		?assertEqual({purged, "twag-a.example.net", hold_expired}, no_purge()),
++		?assertEqual(none, no_purge())
++	end).
++
++origin_host_is_matched_without_case_and_as_binary_test() ->
++	with_hold(5000, fun() ->
++		S1 = down(<<"TWAG-A.example.net">>, up("twag-a.example.net", 7, tracker())),
++		_ = up("Twag-A.example.net", 8, S1),
++		?assertMatch({purged, _, restarted}, no_purge())
++	end).
++
++%% Stopping the STa server does not stop the Diameter service of SWm, SWx and S6b.
++terminate_leaves_the_diameter_service_alone_test() ->
++	?assertEqual(ok, terminate(boom, #sta_state{})).
++
++-endif.
+diff -ruN a/src/aaa_diameter_sta_cb.erl b/src/aaa_diameter_sta_cb.erl
+--- a/src/aaa_diameter_sta_cb.erl	2026-12-31 00:26:13.387330929 +0000
++++ b/src/aaa_diameter_sta_cb.erl	2026-12-31 00:43:18.862906781 +0000
+@@ -29,14 +29,29 @@
+ -define(EAP_CODE_FAILURE, 4).
+ -define(EAP_TYPE_AKA, 23).
+ 
++%% The peer tracker (aaa_diameter_sta) decides about the STa session of the
++%% TWAG: here only a cast, these callbacks run in the Diameter service.
+ peer_up(_SvcName, Peer, State) ->
+ 	lager:info("STa peer up: ~p~n", [Peer]),
++	{Host, Osi} = peer_identity(Peer),
++	aaa_diameter_sta:peer_up(Host, Osi, erlang:monotonic_time()),
+ 	State.
+ 
+ peer_down(_SvcName, Peer, State) ->
+ 	lager:info("STa peer down: ~p~n", [Peer]),
++	{Host, _Osi} = peer_identity(Peer),
++	aaa_diameter_sta:peer_down(Host),
+ 	State.
+ 
++%% The peer's Origin-Host and Origin-State-Id (integer, undefined if it sent none)
++%% from the capabilities exchange.
++peer_identity({_PeerRef, #diameter_caps{origin_host = {_, Host}, origin_state_id = {_, Osi}}}) ->
++	{Host, origin_state_id(Osi)}.
++
++origin_state_id([Id | _]) when is_integer(Id) -> Id;
++origin_state_id(Id) when is_integer(Id) -> Id;
++origin_state_id(_) -> undefined.
++
+ pick_peer([Peer | _], _, _SvcName, _State) ->
+ 	{ok, Peer}.
+ 
+@@ -456,8 +471,8 @@
+ 	lager:info("eap_aka_prime: building challenge imsi=~p access_if=sta kdf_input=~p auth_scheme=\"EAP-AKA'\"~n",
+ 		   [Identity, NetworkName]),
+ 	case NetworkName of
+-	<<"WLAN">> ->
+-		lager:warning("eap_aka_prime: AT_KDF_INPUT is legacy WLAN; check eap_aka_prime_network_name config~n");
++	<<"WLAN">> -> %% the access network identity of a trusted WLAN (TS 24.302 6.4.2.4.5): what a phone computes with
++		lager:debug("eap_aka_prime: AT_KDF_INPUT is the trusted WLAN identity WLAN~n");
+ 	_ ->
+ 		ok
+ 	end.
+@@ -709,4 +724,11 @@
+ 		end
+ 	end}.
+ 
++peer_identity_is_the_remote_origin_host_and_state_id_test() ->
++	Caps = fun(Osi) -> #diameter_caps{origin_host = {"aaa.example.net", "twag-a.example.net"},
++					  origin_state_id = {[], Osi}} end,
++	?assertEqual({"twag-a.example.net", 7}, peer_identity({ref, Caps([7])})),
++	?assertEqual({"twag-a.example.net", undefined}, peer_identity({ref, Caps([])})),
++	?assertEqual({"twag-a.example.net", 9}, peer_identity({ref, Caps(9)})).
++
+ -endif.
+diff -ruN a/src/aaa_ue_fsm.erl b/src/aaa_ue_fsm.erl
+--- a/src/aaa_ue_fsm.erl	2026-12-31 00:26:13.479924768 +0000
++++ b/src/aaa_ue_fsm.erl	2026-12-31 00:27:46.233490281 +0000
+@@ -45,7 +45,7 @@
+ 
+ -export([start/1, stop/1]).
+ -export([init/1,callback_mode/0, handle_event/4, format_status/1,terminate/3]).
+--export([get_server_name_by_imsi/1, get_pid_by_imsi/1, all_pids/0, purge_swm_sessions/3]).
++-export([get_server_name_by_imsi/1, get_pid_by_imsi/1, all_pids/0, purge_swm_sessions/3, purge_sta_sessions/3]).
+ -export([usable_mip6_agent_info/1]).
+ -export([ev_rx_access_auth_request/2, ev_rx_access_auth_complete/2,
+          ev_rx_access_reauth_answer/2, ev_rx_access_auth_request_cmd/2,
+@@ -94,6 +94,10 @@
+ 	        %% Monotonic time at which each SWm session was added, by Session-Id
+ 	        %% (see purge_swm_sessions/3).
+ 	        swm_added = #{}            :: map(),
++	        %% The TWAG (Origin-Host) of the active STa session and the monotonic
++	        %% time it was added (see purge_sta_sessions/3); undefined without one.
++	        sta_gateway                :: string() | undefined,
++	        sta_added                  :: integer() | undefined,
+ 	        %% Access STR waiting for its SAR USER_DEREGISTRATION answer.
+ 	        str_pending                :: {swm | sta, SessionId :: term()} | undefined,
+ 	        %% SAR USER_DEREGISTRATION is due if the login in progress does not
+@@ -142,6 +146,18 @@
+                 {error, Err}
+         end.
+ 
++%% The TWAG with Diameter Origin-Host OriginHost is gone (see aaa_diameter_sta,
++%% sta_peer_hold_ms): end the STa session it served, if it was added before Before
++%% (erlang:monotonic_time()), like an STa STR from that TWAG, without an STA.
++%% Returns {ok, N}, N = 0 or 1.
++purge_sta_sessions(Pid, OriginHost, Before) ->
++        try
++                gen_statem:call(Pid, {rx_sta_peer_lost, OriginHost, Before}, ?TIMEOUT_VAL_PEER_PURGE)
++        catch
++        exit:Err ->
++                {error, Err}
++        end.
++
+ start(Imsi) ->
+         ServerName = get_server_name_by_imsi(Imsi),
+         lager:info("ue_fsm start_link(~p)~n", [ServerName]),
+@@ -351,7 +367,17 @@
+ sta_access_authenticated(#ue_fsm_data{access_if = swm} = Data) ->
+         Data;
+ sta_access_authenticated(Data) ->
+-        Data#ue_fsm_data{access_sess_active = true}.
++        activate_sta_session(Data).
++
++%% The STa session is active; it remembers the TWAG that serves it.
++activate_sta_session(#ue_fsm_data{access_gateway_host = Host} = Data) ->
++        Data#ue_fsm_data{access_sess_active = true,
++                         sta_gateway = sta_host(Host),
++                         sta_added = erlang:monotonic_time()}.
++
++sta_host(Host) when is_binary(Host) -> binary_to_list(Host);
++sta_host(Host) when is_list(Host) -> Host;
++sta_host(_) -> undefined.
+ 
+ %% The access is authenticated and authorized: the login succeeded.
+ login_succeeded(Data) ->
+@@ -450,7 +476,7 @@
+         Data#ue_fsm_data{swm_sessions = maps:put(Id, Session, Sessions),
+                          swm_added = maps:put(Id, erlang:monotonic_time(), Added)};
+ add_access_session(Data) ->
+-        Data#ue_fsm_data{access_sess_active = true}.
++        activate_sta_session(Data).
+ 
+ %% The permanent identity with the realm of the login name.
+ permanent_nai(#ue_fsm_data{imsi = Imsi, nai = NAI}) ->
+@@ -468,6 +494,19 @@
+         {length(Gone), Data#ue_fsm_data{swm_sessions = maps:without(Gone, Sessions),
+                                          swm_added = maps:without(Gone, Added)}}.
+ 
++%% Remove the STa session if the TWAG with Origin-Host Host served it and it was
++%% added before Before. A session without a time stamp counts as old. {N, Data1}.
++take_peer_sta_session(Host, Before, #ue_fsm_data{access_sess_active = true, sta_gateway = Gateway,
++                                                  sta_added = Added} = Data) ->
++        case same_host(Gateway, Host) andalso added_before(Added, Before) of
++        true ->
++                {1, Data#ue_fsm_data{access_sess_active = false, sta_gateway = undefined, sta_added = undefined}};
++        false ->
++                {0, Data}
++        end;
++take_peer_sta_session(_Host, _Before, Data) ->
++        {0, Data}.
++
+ %% Diameter identities compare without regard to case.
+ same_host(A, B) ->
+         HostA = host_string(A),
+@@ -489,7 +528,7 @@
+         error -> error
+         end;
+ take_access_session(sta, _SessionId, #ue_fsm_data{access_sess_active = true} = Data) ->
+-        {ok, Data#ue_fsm_data{access_sess_active = false}};
++        {ok, Data#ue_fsm_data{access_sess_active = false, sta_gateway = undefined, sta_added = undefined}};
+ take_access_session(_AccessIf, _SessionId, _Data) ->
+         error.
+ 
+@@ -1120,6 +1159,17 @@
+                 {keep_state, session_ended_during_login(Data1), [{reply,From,{ok, N}}]}
+         end;
+ 
++%% The TWAG of the STa session is gone, during a login (like an STR).
++state_new({call, From}, {rx_sta_peer_lost, Host, Before}, Data) ->
++        case take_peer_sta_session(Host, Before, Data) of
++        {0, _} ->
++                {keep_state, Data, [{reply,From,{ok, 0}}]};
++        {N, Data1} ->
++                lager:info("ue_fsm state_new event=rx_sta_peer_lost imsi=~p: STa session released~n",
++                           [Data#ue_fsm_data.imsi]),
++                {keep_state, session_ended_during_login(Data1), [{reply,From,{ok, N}}]}
++        end;
++
+ state_new({call, From}, rx_swx_rtr, Data) ->
+         lager:info("ue_fsm state_new event=rx_swx_rtr ~p~n", [aaa_log:safe(Data)]),
+         handle_swx_rtr_during_login(From, Data, fun() -> ok end).
+@@ -1267,6 +1317,29 @@
+                 end
+         end;
+ 
++%% The TWAG of the STa session is gone: as an STa STR from it, but nothing is
++%% answered (the TWAG is not there to get an STA).
++state_authenticated({call, From}, {rx_sta_peer_lost, Host, Before}, Data) ->
++        case take_peer_sta_session(Host, Before, Data) of
++        {0, _} ->
++                {keep_state, Data, [{reply,From,{ok, 0}}]};
++        {N, Data1} ->
++                lager:info("ue_fsm state_authenticated event=rx_sta_peer_lost imsi=~p: STa session released~n",
++                           [Data#ue_fsm_data.imsi]),
++                case any_sess_active(Data1) of
++                true -> %% Other sessions are still active, nothing goes to the HSS
++                        {keep_state, Data1, [{reply,From,{ok, N}}]};
++                false ->
++                        case tx_deregistration(Data1) of
++                        ok ->   {next_state, state_authenticated_wait_swx_saa,
++                                 Data1#ue_fsm_data{str_pending = undefined, s6b_resp_pid = undefined},
++                                 [{reply,From,{ok, N}}]};
++                        {error, _Err} ->
++                                {next_state, state_new, retry_deregistration(Data1), [{reply,From,{ok, N}}]}
++                        end
++                end
++        end;
++
+ %% TS 29.273 9.1.2.3.3: release only the S6b session named by the STR.
+ state_authenticated({call, {Pid, _Tag} = From}, {rx_s6b_str, SessionId}, Data) ->
+         lager:info("ue_fsm state_authenticated event=rx_s6b_str SessionId=~p, ~p~n", [SessionId, aaa_log:safe(Data)]),
+@@ -1565,6 +1638,7 @@
+ swx_wait_action(rx_access_auth_request) -> postpone;
+ swx_wait_action(rx_access_session_termination) -> postpone;
+ swx_wait_action(rx_swm_peer_lost) -> postpone;
++swx_wait_action(rx_sta_peer_lost) -> postpone;
+ %% It belongs to an earlier challenge than the one being prepared or answered.
+ swx_wait_action(rx_access_auth_failure) -> ack;
+ swx_wait_action(rx_access_reauth_answer) -> ack;
+@@ -1625,6 +1699,9 @@
+ handle_event_during_net_dereg({rx_swm_peer_lost, Host, Before}, Data) ->
+         {N, Data1} = take_peer_sessions(Host, Before, Data),
+         {{ok, N}, Data1};
++handle_event_during_net_dereg({rx_sta_peer_lost, Host, Before}, Data) ->
++        {N, Data1} = take_peer_sta_session(Host, Before, Data),
++        {{ok, N}, Data1};
+ handle_event_during_net_dereg(rx_swx_rtr, Data) ->
+         %% We are already tearing down in an ordered manner, accept and do nothing.
+         {{error, dereg_in_progress}, Data};
+@@ -3505,6 +3582,129 @@
+                         ?assertEqual(no_swx_call, expect_swx_call())
+                 after
+                         stop(Pid)
++                end
++        end).
++
++%% The TWAG of an STa session is gone (STa peer loss).
++sta_peer_lost_data(Gateway, Added) ->
++        (authenticated_data())#ue_fsm_data{access_if = sta, swm_sessions = #{}, s6b_sessions = #{},
++                                           access_sess_active = true,
++                                           sta_gateway = Gateway, sta_added = Added}.
++
++sta_peer_lost(Host, Before, Data) ->
++        From = {self(), make_ref()},
++        {From, state_authenticated({call, From}, {rx_sta_peer_lost, Host, Before}, Data)}.
++
++sta_peer_lost_last_session_deregisters_without_an_sta_test() ->
++        with_fake_swx(fun() ->
++                Now = erlang:monotonic_time(),
++                Data = sta_peer_lost_data("twag-a.example.net", Now - 1),
++                {From, {next_state, state_authenticated_wait_swx_saa, Data1, [{reply, From, {ok, 1}}]}} =
++                        sta_peer_lost("twag-a.example.net", Now, Data),
++                ?assertMatch({sar, {"311435300070580", 5, _, [], #{}}}, expect_swx_call()),
++                ?assertEqual(false, Data1#ue_fsm_data.access_sess_active),
++                ?assertEqual(undefined, Data1#ue_fsm_data.sta_gateway),
++                ?assertEqual(undefined, Data1#ue_fsm_data.sta_added),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end).
++
++sta_peer_lost_keeps_the_session_of_another_twag_or_a_newer_connection_test() ->
++        with_fake_swx(fun() ->
++                Now = erlang:monotonic_time(),
++                Data = sta_peer_lost_data("twag-a.example.net", Now - 1),
++                %% another TWAG, case does not matter
++                {From, {keep_state, Data, [{reply, From, {ok, 0}}]}} = sta_peer_lost("twag-b.example.net", Now, Data),
++                {_, {next_state, _, _, [{reply, _, {ok, 1}}]}} = sta_peer_lost("TWAG-A.example.net", Now, Data),
++                %% a session added after the TWAG came back
++                Newer = sta_peer_lost_data("twag-a.example.net", Now + 1),
++                {_, {keep_state, Newer, [{reply, _, {ok, 0}}]}} = sta_peer_lost("twag-a.example.net", Now, Newer),
++                %% no STa session at all
++                None = (sta_peer_lost_data(undefined, undefined))#ue_fsm_data{access_sess_active = false},
++                {_, {keep_state, None, [{reply, _, {ok, 0}}]}} = sta_peer_lost("twag-a.example.net", Now, None),
++                _ = expect_swx_call(),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end).
++
++sta_peer_lost_with_an_swm_session_left_does_not_touch_the_hss_test() ->
++        with_fake_swx(fun() ->
++                Now = erlang:monotonic_time(),
++                Data = (sta_peer_lost_data("twag-a.example.net", Now - 1))#ue_fsm_data{
++                         swm_sessions = #{<<"epdg;1">> => swm_session("ims")}},
++                {From, {keep_state, Data1, [{reply, From, {ok, 1}}]}} = sta_peer_lost("twag-a.example.net", Now, Data),
++                ?assertEqual(false, Data1#ue_fsm_data.access_sess_active),
++                ?assertEqual(Data#ue_fsm_data.swm_sessions, Data1#ue_fsm_data.swm_sessions),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end).
++
++sta_peer_loss_does_not_end_swm_sessions_of_the_same_host_name_test() ->
++        %% an SWm session of an ePDG with the same Origin-Host is not an STa session
++        Now = erlang:monotonic_time(),
++        Data = (sta_peer_lost_data("twag-a.example.net", Now - 1))#ue_fsm_data{
++                 swm_sessions = #{<<"epdg;1">> => (swm_session("ims"))#{epdg => #{origin_host => "twag-a.example.net"}}}},
++        {N, Data1} = take_peer_sta_session("twag-a.example.net", Now, Data),
++        ?assertEqual(1, N),
++        ?assertEqual(Data#ue_fsm_data.swm_sessions, Data1#ue_fsm_data.swm_sessions).
++
++sta_peer_lost_is_postponed_while_an_swx_answer_is_pending_test() ->
++        Data = sta_peer_lost_data("twag-a.example.net", erlang:monotonic_time()),
++        From = {self(), make_ref()},
++        Ev = {rx_sta_peer_lost, "twag-a.example.net", erlang:monotonic_time()},
++        lists:foreach(
++          fun(State) ->
++                  ?assertEqual({keep_state, Data, [postpone]}, ?MODULE:State({call, From}, Ev, Data))
++          end,
++          [state_wait_swx_maa, state_wait_swx_saa, state_authenticated_wait_swx_saa]).
++
++sta_peer_lost_during_a_login_defers_the_deregistration_test() ->
++        with_fake_swx(fun() ->
++                Now = erlang:monotonic_time(),
++                Data = sta_peer_lost_data("twag-a.example.net", Now - 1),
++                From = {self(), make_ref()},
++                {keep_state, Data1, [{reply, From, {ok, 1}}]} =
++                        state_new({call, From}, {rx_sta_peer_lost, "twag-a.example.net", Now}, Data),
++                ?assertEqual(false, Data1#ue_fsm_data.access_sess_active),
++                ?assertEqual(true, Data1#ue_fsm_data.dereg_due),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end).
++
++sta_peer_lost_during_net_initiated_deregistration_only_removes_test() ->
++        with_fake_swx(fun() ->
++                Now = erlang:monotonic_time(),
++                Data = sta_peer_lost_data("twag-a.example.net", Now - 1),
++                {{ok, 1}, Data1} = handle_event_during_net_dereg({rx_sta_peer_lost, "twag-a.example.net", Now}, Data),
++                ?assertEqual(false, Data1#ue_fsm_data.access_sess_active),
++                ?assertEqual(no_swx_call, expect_swx_call())
++        end).
++
++%% An STa login remembers its TWAG; an STa STR forgets it.
++sta_login_remembers_the_twag_and_str_forgets_it_test() ->
++        Data = #ue_fsm_data{imsi = "311435300070580", access_if = sta, access_gateway_host = "twag-a.example.net"},
++        Data1 = add_access_session(Data),
++        ?assertEqual(true, Data1#ue_fsm_data.access_sess_active),
++        ?assertEqual("twag-a.example.net", Data1#ue_fsm_data.sta_gateway),
++        ?assert(is_integer(Data1#ue_fsm_data.sta_added)),
++        {ok, Data2} = take_access_session(sta, "twag;1", Data1),
++        ?assertEqual({false, undefined, undefined},
++                     {Data2#ue_fsm_data.access_sess_active, Data2#ue_fsm_data.sta_gateway, Data2#ue_fsm_data.sta_added}).
++
++%% End to end through a real FSM process.
++purge_sta_sessions_through_the_fsm_test() ->
++        with_fake_swx(fun() ->
++                Imsi = "311435300070582",
++                {ok, Pid} = start(Imsi),
++                try
++                        Now = erlang:monotonic_time(),
++                        Data = (sta_peer_lost_data("twag-a.example.net", Now - 1))#ue_fsm_data{
++                                 imsi = Imsi,
++                                 swm_sessions = #{<<"epdg;1">> => swm_session("ims")}},
++                        _ = sys:replace_state(Pid, fun(_) -> {state_authenticated, Data} end),
++                        ?assertEqual({ok, 0}, purge_sta_sessions(Pid, "twag-b.example.net", Now)),
++                        ?assertEqual({ok, 1}, purge_sta_sessions(Pid, "twag-a.example.net", Now)),
++                        {state_authenticated, Data1} = sys:get_state(Pid),
++                        ?assertEqual(false, Data1#ue_fsm_data.access_sess_active),
++                        ?assertEqual(no_swx_call, expect_swx_call())
++                after
++                        stop(Pid)
+                 end
+         end).
+ 
+diff -ruN a/src/vectorcore_aaa_sup.erl b/src/vectorcore_aaa_sup.erl
+--- a/src/vectorcore_aaa_sup.erl	2026-12-31 00:26:13.426563527 +0000
++++ b/src/vectorcore_aaa_sup.erl	2026-12-31 00:32:09.520627330 +0000
+@@ -3,12 +3,20 @@
+ 
+ -export([start_link/0]).
+ -export([init/1]).
++-ifdef(TEST).
++-export([standin/0]).
++-endif.
+ 
+ -define(SERVER, ?MODULE).
+ 
+ start_link() ->
+ 	supervisor:start_link({local, ?SERVER}, ?MODULE, []).
+ 
++%% The STa supervisor: STa failures stay in STa.
++init(sta) ->
++	AAADiaSTaServer = {aaa_diameter_sta, {aaa_diameter_sta, start_link, []},
++			 permanent, 5000, worker, [aaa_diameter_sta, aaa_diameter_sta_cb]},
++	{ok, {{one_for_one, 5, 10}, [AAADiaSTaServer]}};
+ init([]) ->
+ 	lager:notice("VectorCore AAA starting AAA services"),
+ 	AAADiaSWxClient = {aaa_diameter_swx, {aaa_diameter_swx, start_link, []},
+@@ -17,6 +25,62 @@
+ 			 permanent, 5000, worker, [aaa_diameter_s6b, aaa_diameter_s6b_cb]},
+ 	AAADiaSWmServer = {aaa_diameter_swm, {aaa_diameter_swm, start_link, []},
+ 			 permanent, 5000, worker, [aaa_diameter_swm, aaa_diameter_swm_cb]},
+-	AAADiaSTaServer = {aaa_diameter_sta, {aaa_diameter_sta, start_link, []},
+-			 permanent, 5000, worker, [aaa_diameter_sta, aaa_diameter_sta_cb]},
+-	{ok, {{one_for_all, 5, 10}, [{vectorcore_aaa_diameter, {vectorcore_aaa_diameter, start_link, []}, permanent, 5000, worker, [vectorcore_aaa_diameter]}, AAADiaSWxClient, AAADiaS6bServer, AAADiaSWmServer, AAADiaSTaServer]}}.
++	%% STa runs under a supervisor of its own that is not restarted with its siblings
++	%% (temporary): an STa failure restarts the STa server only, and if it keeps failing
++	%% the STa supervisor gives up, SWm, SWx and S6b go on (see init(sta)).
++	AAADiaSTaSup = {vectorcore_aaa_sta_sup, {supervisor, start_link, [{local, vectorcore_aaa_sta_sup}, ?MODULE, sta]},
++			 temporary, infinity, supervisor, [?MODULE]},
++	{ok, {{one_for_all, 5, 10}, [{vectorcore_aaa_diameter, {vectorcore_aaa_diameter, start_link, []}, permanent, 5000, worker, [vectorcore_aaa_diameter]}, AAADiaSWxClient, AAADiaS6bServer, AAADiaSWmServer, AAADiaSTaSup]}};
++%% a tree of the tests' own, with the strategy of the real one
++init({test, Children}) ->
++	{ok, {{one_for_all, 5, 10}, Children}}.
++
++-ifdef(TEST).
++-include_lib("eunit/include/eunit.hrl").
++
++%% An STa crash restarts STa only: the other servers (a stand-in for SWm here) keep their process.
++sta_crash_does_not_restart_the_other_servers_test() ->
++	{ok, {{one_for_all, _, _}, Children}} = init([]),
++	StaSup = lists:last(Children),
++	?assertMatch({vectorcore_aaa_sta_sup, _, temporary, infinity, supervisor, _}, StaSup),
++	Swm = {swm_standin, {?MODULE, standin, []}, permanent, 5000, worker, [?MODULE]},
++	{ok, Top} = supervisor:start_link({local, sta_test_top}, ?MODULE, {test, [Swm, StaSup]}),
++	try
++		SwmPid = whereis(swm_standin),
++		Sta1 = whereis(aaa_diameter_sta),
++		true = is_pid(SwmPid) andalso is_pid(Sta1),
++		%% one crash: STa is back, SWm is the same process
++		exit(Sta1, kill),
++		Sta2 = wait_new(aaa_diameter_sta, Sta1),
++		?assertEqual(SwmPid, whereis(swm_standin)),
++		%% STa that keeps crashing gives up, SWm is still the same process
++		crash_until_gone(Sta2, 20),
++		?assertEqual(undefined, whereis(vectorcore_aaa_sta_sup)),
++		?assertEqual(SwmPid, whereis(swm_standin)),
++		?assert(is_process_alive(Top))
++	after
++		unlink(Top), exit(Top, shutdown), timer:sleep(50)
++	end.
++
++standin() ->
++	{ok, spawn_link(fun() -> register(swm_standin, self()), receive stop -> ok end end)}.
++
++wait_new(Name, Old) ->
++	wait_new(Name, Old, 100).
++wait_new(Name, Old, 0) -> error({not_restarted, Name, Old});
++wait_new(Name, Old, N) ->
++	case whereis(Name) of
++	Pid when is_pid(Pid), Pid =/= Old -> Pid;
++	_ -> timer:sleep(20), wait_new(Name, Old, N - 1)
++	end.
++
++crash_until_gone(_Pid, 0) -> error(sta_supervisor_still_up);
++crash_until_gone(Pid, N) ->
++	exit(Pid, kill),
++	timer:sleep(30),
++	case whereis(vectorcore_aaa_sta_sup) of
++	undefined -> ok;
++	_ -> crash_until_gone(case whereis(aaa_diameter_sta) of P when is_pid(P) -> P; _ -> Pid end, N - 1)
++	end.
++
++-endif.
