@@ -60,12 +60,13 @@ SITE_KEYS="EPDG_IP AAA_IP PGW_GTPC_IP MCC MNC XDP_IF XDP_MODE
  NODE_ID MGMT_IP LINK_IP UPSTREAM_RID WG_PORT
  PEER_NODE_NAME PEER_MGMT_IP PEER_TRANSIT_IP PEER_LOOPBACK PEER_LINK_IP PEER_WG_PUBLIC_KEY
  S2B_SOURCE SWM_IDENTITY
+ AAA_STA STA_ANID
  EPDG_MODE SWU_BUCKETS SWU_PREFERRED
  SWU_WEIGHT_A SWU_WEIGHT_B BUCKET_AUTO_HANDBACK BUCKET_HOLD_DOWN BUCKET_MAX_MOVES CALL_QUIET_SEC CALL_RTP_BPS"
 read_site() { # read_site FILE
 	local k v line
 	for k in $SITE_KEYS; do printf -v "$k" '%s' ''; done
-	XDP_MODE=native TRANSIT_PREFIX=24 OSPF_AREA=0.0.0.0 WG_PORT=51820 S2B_SOURCE=service SWM_IDENTITY=shared EPDG_MODE=active-standby
+	XDP_MODE=native TRANSIT_PREFIX=24 OSPF_AREA=0.0.0.0 WG_PORT=51820 S2B_SOURCE=service SWM_IDENTITY=shared AAA_STA=on STA_ANID=WLAN EPDG_MODE=active-standby
 	SWU_WEIGHT_A=50 SWU_WEIGHT_B=50 BUCKET_AUTO_HANDBACK=on BUCKET_HOLD_DOWN=10m BUCKET_MAX_MOVES=6 CALL_QUIET_SEC=30 CALL_RTP_BPS=8000
 	while IFS= read -r line || [ -n "$line" ]; do
 		# split at the first "=": read with IFS="=" would drop the "=" a base64 value ends with
@@ -107,9 +108,14 @@ netof() { # netof IP PREFIX -> the network address in CIDR form
 #   S2B_IP the configured S2b GTP-C/GTP-U address; S2B_FROM_NODE true: the node address instead (pair)
 #   GTP_HOLD the service address, held on UDP 2123/2152 while S2b runs on the node address (pair)
 #   SWM_PER_NODE true: SWm Origin-Host epdg-<node>.<realm> (pair)
+#   AAA_APPS the Diameter applications of the AAA (deploy/aaa.config.in): sta too unless AAA_STA=off; STA_ANID is checked here
 node_vars() {
 	case $S2B_SOURCE in service | node) ;; *) die "S2B_SOURCE must be service or node: '$S2B_SOURCE'" ;; esac
 	case $SWM_IDENTITY in shared | node) ;; *) die "SWM_IDENTITY must be shared or node: '$SWM_IDENTITY'" ;; esac
+	case $AAA_STA in on | off) ;; *) die "AAA_STA must be on or off: '$AAA_STA'" ;; esac
+	[[ $STA_ANID =~ ^[A-Za-z0-9]([A-Za-z0-9._-]{0,126}[A-Za-z0-9])?$ ]] || die "STA_ANID must be a name of letters, digits, . _ - (WLAN): '$STA_ANID'"
+	AAA_APPS='swm, s6b, swx'
+	[ "$AAA_STA" = off ] || AAA_APPS="$AAA_APPS, sta"
 	EPDG_NODES='' S2B_IP=$EPDG_IP S2B_FROM_NODE=false GTP_HOLD='' SWM_PER_NODE=false SWM_LOCAL=$EPDG_IP LEGACY_LISTEN=$EPDG_IP
 	if [ -n "$NODE_ID" ]; then
 		case $NODE_ID in a | b) ;; *) die "NODE_ID must be a or b: '$NODE_ID'" ;; esac

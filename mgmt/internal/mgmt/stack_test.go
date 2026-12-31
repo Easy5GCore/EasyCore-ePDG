@@ -76,7 +76,7 @@ func TestMergeAAAGolden(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for k, w := range map[string]string{"diameter.origin_host": "aaa.epc.mnc001.mcc001.3gppnetwork.org", "diameter.listen_ip": "203.0.113.11", "diameter.watchdog_okay": "0", "logging.error_level": "error", "diameter.apps": "swm,s6b,swx", "aka.network_name": "wlan.mnc001.mcc001.3gppnetwork.org", "logging.file_size": "10485760"} {
+	for k, w := range map[string]string{"diameter.origin_host": "aaa.epc.mnc001.mcc001.3gppnetwork.org", "diameter.listen_ip": "203.0.113.11", "diameter.watchdog_okay": "0", "logging.error_level": "error", "diameter.apps": "swm,s6b,swx,sta", "diameter.sta_peer_hold_ms": "99000", "aka.network_name": "WLAN", "logging.file_size": "10485760"} {
 		if base[k] != w {
 			t.Errorf("baseline %s = %q, want %q", k, base[k], w)
 		}
@@ -458,7 +458,7 @@ func TestEveryAAAKeyIsCatalogued(t *testing.T) {
 	}
 	// the template's own top-level and lager keys
 	tpl, _ := os.ReadFile(filepath.Join(kitRoot, "deploy", "aaa.config.in"))
-	for _, m := range regexp.MustCompile(`\{(log_root|colored|crash_log|error_logger_redirect|eap_aka_prime_network_name|swm_peer_hold_ms)\b`).FindAllStringSubmatch(string(tpl), -1) {
+	for _, m := range regexp.MustCompile(`\{(log_root|colored|crash_log|error_logger_redirect|eap_aka_prime_network_name|swm_peer_hold_ms|sta_peer_hold_ms)\b`).FindAllStringSubmatch(string(tpl), -1) {
 		if !have[m[1]] {
 			t.Errorf("aaa.config.in writes %s, the catalogue lacks it", m[1])
 		}
@@ -515,5 +515,69 @@ func TestLoggingFileEmptyAndConsoleSetting(t *testing.T) {
 	}
 	if _, err := console.normalize("maybe"); err == nil {
 		t.Fatal("console accepts a non-boolean")
+	}
+}
+
+// The AAA also serves STa (a TWAG, TS 29.273) unless the site file says AAA_STA=off; the AKA' network name of STa is the
+// access network identity WLAN (TS 24.302 6.4.2.4.5). deploy/tests/aaa_sta.sh checks the shell side of the same.
+func TestBaselineAAAStaSwitches(t *testing.T) {
+	st := Stacks["aaa"]
+	with := func(kv ...string) map[string]string {
+		s := map[string]string{}
+		for k, v := range testSite {
+			s[k] = v
+		}
+		for i := 0; i+1 < len(kv); i += 2 {
+			s[kv[i]] = kv[i+1]
+		}
+		return s
+	}
+	base, text, err := st.baseline(kitRoot, with())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base["diameter.apps"] != "swm,s6b,swx,sta" || base["aka.network_name"] != "WLAN" || base["diameter.sta_peer_hold_ms"] != "99000" {
+		t.Errorf("default baseline: apps=%q network_name=%q hold=%q", base["diameter.apps"], base["aka.network_name"], base["diameter.sta_peer_hold_ms"])
+	}
+	if !strings.Contains(text, "{apps, [swm, s6b, swx, sta]}") || strings.Contains(text, "@AAA_APPS@") {
+		t.Errorf("default text:\n%s", text)
+	}
+	base, text, err = st.baseline(kitRoot, with("AAA_STA", "off", "STA_ANID", "wlan.example"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if base["diameter.apps"] != "swm,s6b,swx" || base["aka.network_name"] != "wlan.example" || !strings.Contains(text, "{apps, [swm, s6b, swx]}") {
+		t.Errorf("STa off: apps=%q network_name=%q", base["diameter.apps"], base["aka.network_name"])
+	}
+	// an owner override of the application list and of the hold is merged like the other keys
+	o, err := st.ParseOverrides("diameter.apps = swm, swx, sta\ndiameter.sta_peer_hold_ms = 0\n")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := st.Merge(text, o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !strings.Contains(got, "{apps, [swm, swx, sta]}") || !strings.Contains(got, "{sta_peer_hold_ms, 0}") {
+		t.Errorf("merged:\n%s", got)
+	}
+	if _, err := st.ParseOverrides("diameter.apps = swm, bogus\n"); err == nil {
+		t.Error("an unknown application was accepted")
+	}
+}
+
+func TestStaSiteKeysAreValidated(t *testing.T) {
+	for _, c := range []struct {
+		k, v string
+		ok   bool
+	}{{"AAA_STA", "on", true}, {"AAA_STA", "off", true}, {"AAA_STA", "", true}, {"AAA_STA", "yes", false},
+		{"STA_ANID", "WLAN", true}, {"STA_ANID", "wlan.mnc001.mcc001.3gppnetwork.org", true}, {"STA_ANID", "WL AN", false}, {"STA_ANID", `WL"AN`, false}} {
+		err := validateValue(fieldByKey[c.k], c.v)
+		if (err == nil) != c.ok {
+			t.Errorf("%s=%q: error %v, want ok=%v", c.k, c.v, err, c.ok)
+		}
+	}
+	if fieldByKey["AAA_STA"].Default != "on" || fieldByKey["STA_ANID"].Default != "WLAN" {
+		t.Error("the defaults of AAA_STA and STA_ANID are on and WLAN")
 	}
 }

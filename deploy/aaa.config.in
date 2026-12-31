@@ -1,6 +1,6 @@
 %% vectorcore-aaa, the ePDG's 3GPP AAA. Written by deploy/install.sh from deploy/aaa.config.in and the site file.
 %% A passive Diameter node on @AAA_IP@:3868/TCP (host networking). The peers connect to it:
-%%   the ePDG (SWm), the core's HSS (SWx) and the core's SMF/PGW-C (S6b).
+%%   the ePDG (SWm), the core's HSS (SWx), the core's SMF/PGW-C (S6b) and, with AAA_STA=on, the TWAG nodes (STa).
 [{vectorcore_aaa,
   [{diameter,
     [{origin_host, "aaa.epc.mnc@MNC3@.mcc@MCC@.3gppnetwork.org"},
@@ -15,12 +15,17 @@
      %% once. With RFC 3539's REOPEN (okay 3) Erlang diameter throws its requests away until 3 watchdog exchanges
      %% passed, 90 s at a 30 s watchdog: every authentication in that time fails.
      {watchdog_config, [{okay, 0}, {suspect, 1}]},
-     {apps, [swm, s6b, swx]},
+     %% swm, s6b, swx and, unless AAA_STA=off in the site file, sta (TS 29.273 trusted WLAN, a TWAG)
+     {apps, [@AAA_APPS@]},
      {peers, []}
     ]},
    %% ms an ePDG may stay disconnected before its SWm sessions are ended (0 = never; a restarted ePDG, seen by its Origin-State-Id, is purged at once)
    {swm_peer_hold_ms, 99000},
-   {eap_aka_prime_network_name, "wlan.mnc@MNC3@.mcc@MCC@.3gppnetwork.org"}
+   %% ms a TWAG may stay disconnected before its STa session is ended (0 = never; a restarted TWAG, seen by its Origin-State-Id, is purged at once)
+   {sta_peer_hold_ms, 99000},
+   %% the access network identity of EAP-AKA' on STa (STA_ANID in the site file, "WLAN" for a trusted WLAN, TS 24.302 6.4.2.4.5);
+   %% SWm uses EAP-AKA (no network name). Keep this key last: the settings merge adds keys after it.
+   {eap_aka_prime_network_name, "@STA_ANID@"}
   ]},
  {lager, [
     {log_root, "log"},

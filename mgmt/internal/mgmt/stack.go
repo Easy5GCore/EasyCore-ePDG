@@ -201,14 +201,15 @@ var aaaBase = []SField{
 	fa("diameter.listen_ip", "Diameter Listener", "Listen Address", "The address the AAA listens on (the AAA service address). Peers connect to it: the ePDG (SWm), the core's HSS (SWx) and the PGW-C (S6b).", "").req().at(aaaQ("listen_ip")),
 	fi("diameter.listen_port", "Diameter Listener", "Listen Port", "Diameter port.", "3868", 1, 65535).at(aaaV("listen_port")),
 	fe("diameter.proto", "Diameter Listener", "Transport", "tcp or sctp.", "tcp", "tcp", "sctp").at(aaaV("proto")),
-	SField{Key: "diameter.apps", Group: "Diameter Listener", Kind: kList, Label: "Applications", Help: "The Diameter applications the AAA serves: swm (ePDG), s6b (PGW) and swx (HSS).", Builtin: "swm,s6b,swx", Enum: []string{"swm", "s6b", "swx"}}.at(aaaT("{apps,", `\{apps,\s*\[([^\]]*)\]\}`)),
+	SField{Key: "diameter.apps", Group: "Diameter Listener", Kind: kList, Label: "Applications", Help: "The Diameter applications the AAA serves: swm (ePDG), s6b (PGW), swx (HSS) and sta (a TWAG, trusted WLAN). The kit renders sta unless the site file says AAA_STA=off.", Builtin: "swm,s6b,swx,sta", Enum: []string{"swm", "s6b", "swx", "sta"}}.at(aaaT("{apps,", `\{apps,\s*\[([^\]]*)\]\}`)),
 	SField{Key: "diameter.peers", Group: "Diameter Listener", Kind: kTerm, Label: "Peers (Erlang Term)", Help: "Statically configured peers the AAA connects out to, as an Erlang list. [] keeps the AAA passive: the peers connect to it (the kit's design).", Builtin: "[]"}.at(aaaT("{peers,", `\{peers,\s*(\[.*\])\}`)),
 	fi("diameter.connect_timer", "Diameter Timers", "Connect Timer (ms)", "Milliseconds before a peer connection attempt is retried.", "30000", 1, 3600000).at(aaaV("connect_timer")),
 	fi("diameter.watchdog_timer", "Diameter Timers", "Watchdog Timer (ms)", "Milliseconds between Device-Watchdog requests to an idle peer.", "30000", 1, 3600000).at(aaaV("watchdog_timer")),
 	fi("diameter.watchdog_okay", "Diameter Timers", "Watchdog Okay Count", "Watchdog answers a reconnected peer must give before its requests are served (RFC 3539 REOPEN). 0 serves it at once: with 3 an ePDG that reconnects waits 3 watchdog intervals (90 s), and every authentication in that time fails.", "0", 0, 100).at(aaaT("watchdog_config", `\{okay,\s*([0-9]+)\}`)),
 	fi("diameter.watchdog_suspect", "Diameter Timers", "Watchdog Suspect Count", "Missed answers that make a peer suspect (RFC 3539 suspect).", "1", 1, 100).at(aaaT("watchdog_config", `\{suspect,\s*([0-9]+)\}`)),
 	fi("diameter.swm_peer_hold_ms", "Diameter Timers", "SWm Peer Hold (ms)", "How long an ePDG may stay disconnected before the AAA ends its SWm sessions (the last one of a user also deregisters it at the HSS). An ePDG that reconnects with a new Origin-State-Id (it restarted) has its sessions ended at once; one that comes back inside the hold with the same one keeps them. 99000 is the HA failover time (peer lost 3 s, confirm 6 s, promotion deadline 90 s); 0 ends them only on a restart.", "99000", 0, 86400000).at(aaaV("swm_peer_hold_ms")),
-	ft("aka.network_name", "EAP-AKA And AKA'", "AKA' Network Name", "The network name in EAP-AKA' (wlan.mnc<MNC>.mcc<MCC>.3gppnetwork.org). It enters the key derivation: the phone must be told the same.", "").req().at(aaaQ("eap_aka_prime_network_name")),
+	fi("diameter.sta_peer_hold_ms", "Diameter Timers", "STa Peer Hold (ms)", "How long a TWAG may stay disconnected before the AAA ends its STa sessions (the last one of a user also deregisters it at the HSS). A TWAG that reconnects with a new Origin-State-Id (it restarted) has its sessions ended at once; one that comes back inside the hold with the same one keeps them. 99000 is the HA failover time like the SWm hold; 0 ends them only on a restart.", "99000", 0, 86400000).at(aaaV("sta_peer_hold_ms")),
+	ft("aka.network_name", "EAP-AKA And AKA'", "AKA' Network Name", "The access network identity in EAP-AKA' on STa: WLAN for a trusted WLAN (TS 24.302 6.4.2.4.5; the kit sets it from the site file's STA_ANID). It enters the key derivation: the phone and the TWAG must use the same. SWm (EAP-AKA) does not use it.", "").req().at(aaaQ("eap_aka_prime_network_name")),
 	fe("logging.console_level", "Logging", "Console Log Level", "Level of the AAA's console log (docker logs).", "info", logLevels...).at(aaaT("lager_console_backend", `\{level,\s*([a-z]+)\}`)),
 	fe("logging.file_level", "Logging", "File Log Level", "Level of console.log.", "info", logLevels...).at(aaaT(`"console.log"`, `\{level,\s*([a-z]+)\}`)),
 	fe("logging.error_level", "Logging", "Error Log Level", "Level of error.log.", "error", logLevels...).at(aaaT(`"error.log"`, `\{level,\s*([a-z]+)\}`)),
@@ -440,6 +441,10 @@ func renderTemplate(tmpl string, site map[string]string) string {
 	}
 	for k, v := range nodeVars(site) {
 		vals[k] = v
+	}
+	vals["AAA_APPS"], vals["STA_ANID"] = "swm, s6b, swx", orStr(site["STA_ANID"], "WLAN")
+	if site["AAA_STA"] != "off" {
+		vals["AAA_APPS"] += ", sta"
 	}
 	return siteSubst.ReplaceAllStringFunc(tmpl, func(m string) string {
 		if v, ok := vals[m[1:len(m)-1]]; ok {

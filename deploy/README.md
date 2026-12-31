@@ -11,7 +11,7 @@ All addresses below are documentation addresses: use your own.
 | Container | Image | Built from | Listens on |
 | --- | --- | --- | --- |
 | `epdg` | `easycore-epdg:<commit>` | this repository, at the checked-out commit (`deploy/epdg/Dockerfile`) | `EPDG_IP`: UDP 500 and 4500 (SWu), UDP 2123 and 2152 (S2b), TCP 8080 is not here: the admin API binds `127.0.0.1` |
-| `aaa` | `easycore-epdg-aaa:<pin>-<hash>` | [vectorcore-aaa](https://github.com/vectorcore-mobile/vectorcore-aaa), vendored in `deploy/aaa/upstream` at the commit `deploy/aaa/upstream/UPSTREAM` names (AGPL-3.0, `COPYING`), with the kit's patches `deploy/aaa/patches/*.patch`; `<hash>` is 8 hex of the Dockerfile and the patches, so a changed patch builds a new image | `AAA_IP`: TCP 3868 (SWm from the ePDG, SWx with the HSS, S6b from the PGW) |
+| `aaa` | `easycore-epdg-aaa:<pin>-<hash>` | [vectorcore-aaa](https://github.com/vectorcore-mobile/vectorcore-aaa), vendored in `deploy/aaa/upstream` at the commit `deploy/aaa/upstream/UPSTREAM` names (AGPL-3.0, `COPYING`), with the kit's patches `deploy/aaa/patches/*.patch`; `<hash>` is 8 hex of the Dockerfile and the patches, so a changed patch builds a new image | `AAA_IP`: TCP 3868 (SWm from the ePDG, SWx with the HSS, S6b from the PGW, STa from a TWAG) |
 
 Both images are built on the host by `install.sh`. Nothing is pulled from a registry except the base images
 (`golang`, `debian`, `erlang`) and the AAA's rebar3 dependencies.
@@ -32,12 +32,54 @@ The AAA's patches (`deploy/aaa/patches`, applied in name order by the Dockerfile
   `SWM_IDENTITY=node` each node of a pair is its own peer. The AAA accepts one connection per Origin-Host; a second CER
   with the same one is refused (4003) until the old connection is gone, which the ePDG's reconnect backoff rides out.
 
+- `0003` **STa peer loss** (`sta_peer_hold_ms`). The same for a TWAG (trusted WLAN access gateway, STa, TS 29.273): the
+  AAA keys the TWAG's STa session by its Origin-Host, keeps it for `sta_peer_hold_ms` (default 99000, 0 turns the timed
+  purge off) after the TWAG's connection goes away, and ends it at once when the TWAG reconnects with a different
+  Origin-State-Id (it restarted). Ending a session works like an STa STR without the STA; the user's last session also
+  sends SWx SAR USER_DEREGISTRATION. Each purge logs `STa peer <host> lost (restarted|hold expired): N STa session(s) ended`.
+  The patch also keeps an STa failure away from SWm: the STa server runs under a supervisor of its own (it is restarted
+  alone, and given up on after more than 5 crashes in 10 s while SWm, SWx and S6b go on) and no longer stops the shared Diameter
+  service when it ends. And the trusted-WLAN identity `WLAN` is no longer logged as a warning.
+
 ```
 Phone ── SWu (IKEv2, EAP-AKA, IPsec) ──▶ epdg ── S2b (GTPv2-C, GTP-U) ──▶ core SMF/PGW-C, UPF
                                           │
                                           └─ SWm ──▶ aaa ◀── SWx ── core HSS
                                                          ◀── S6b ── core SMF/PGW-C
 ```
+
+### STa for a TWAG (Hotspot 2.0)
+
+The AAA serves STa (TS 29.273) on the same Diameter address as SWm, SWx and S6b, so the TWAG pair of a trusted
+Wi-Fi (Hotspot 2.0) access can authenticate phones against the core's HSS and register their PDN connection through the
+same AAA the S6b registration finds. `AAA_STA` and `STA_ANID` in the site file (and in the ePDG settings API) control it:
+
+| Site key | Default | What the kit renders |
+| --- | --- | --- |
+| `AAA_STA` | `on` | `on`: `{apps, [swm, s6b, swx, sta]}` in `aaa.config`, so the AAA's capabilities answer also names STa. `off`: `{apps, [swm, s6b, swx]}`, as before this release. Advertising STa changes nothing for the other peers: the ePDG reads only the Result-Code of the CEA, and the core's HSS and SMF pick the application they share |
+| `STA_ANID` | `WLAN` | `eap_aka_prime_network_name`: the access network identity in EAP-AKA' on STa. A phone on a trusted WLAN computes with `WLAN` (TS 24.302 6.4.2.4.5), so the AAA must use the same or every STa authentication fails its AT_MAC check. SWm (EAP-AKA, type 23, from the IKEv2 phones) has no network name and does not use it. Change it only for a TWAG that sends another identity |
+
+The same on both nodes of a pair. Other STa settings are in the settings API under the AAA (`diameter.sta_peer_hold_ms`,
+`env.dia_sta_*`).
+
+Peers of the AAA (it only listens; `diameter.peers` stays `[]`):
+
+| Peer | Application | Origin-Host | Notes |
+| --- | --- | --- | --- |
+| ePDG | SWm | `epdg.epc...` (`SWM_IDENTITY=shared`) or `epdg-a.epc...`, `epdg-b.epc...` | `swm_peer_hold_ms` |
+| TWAG node | STa | its own, one per node (for example `twag-a.<your domain>`) | `sta_peer_hold_ms`; a TWAG node must not share an Origin-Host with another node: the AAA accepts one connection per Origin-Host |
+| Core HSS | SWx | the HSS's | the AAA sends it MAR and SAR |
+| Core SMF/PGW-C | S6b | the SMF's | AAR/STR; for a TWAG session the SMF registers the PDN connection with the same AAA |
+
+There is no allow list: the AAA accepts a capabilities exchange from any peer that shares an application with it (a peer
+with none is refused with 5010) and tells peers apart by Origin-Host. Keep Diameter port 3868 on `AAA_IP` reachable by
+the TWAG nodes and nobody else (the network is the access control). The AAA's address is the floating one, so the TWAG
+nodes follow the AAA across a failover.
+
+Known limits: STa authentication uses EAP-AKA'. The AAA sends the HSS an SWx MAR with the scheme `EAP-AKA'` and the
+network name in SIP-Authentication-Context, and expects CK' and IK' back. The core's HSS must support that scheme
+(an HSS that only knows `EAP-AKA` answers 5006 and the phone is rejected). A RAR or ASR to a TWAG goes to the first
+connected STa peer.
 
 ## Files
 
