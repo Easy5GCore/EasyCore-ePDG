@@ -23,6 +23,8 @@
    {swm_peer_hold_ms, 99000},
    %% ms a TWAG may stay disconnected before its STa session is ended (0 = never; a restarted TWAG, seen by its Origin-State-Id, is purged at once)
    {sta_peer_hold_ms, 99000},
+   %% STa also offers EAP-AKA (type 23) next to EAP-AKA' (type 50): by the NAI's first digit, 0 = EAP-AKA, 6 = EAP-AKA' (STA_EAP_AKA in the site file)
+   {sta_eap_aka, @STA_EAP_AKA_BOOL@},
    %% the access network identity of EAP-AKA' on STa (STA_ANID in the site file, "WLAN" for a trusted WLAN, TS 24.302 6.4.2.4.5);
    %% SWm uses EAP-AKA (no network name). Keep this key last: the settings merge adds keys after it.
    {eap_aka_prime_network_name, "@STA_ANID@"}

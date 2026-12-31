@@ -40,6 +40,12 @@ The AAA's patches (`deploy/aaa/patches`, applied in name order by the Dockerfile
   The patch also keeps an STa failure away from SWm: the STa server runs under a supervisor of its own (it is restarted
   alone, and given up on after more than 5 crashes in 10 s while SWm, SWx and S6b go on) and no longer stops the shared Diameter
   service when it ends. And the trusted-WLAN identity `WLAN` is no longer logged as a warning.
+- `0004` **STa: EAP-AKA next to EAP-AKA', and the ANID in the MAR.** On STa the AAA now runs EAP-AKA (type 23) as well as
+  EAP-AKA' (type 50), chosen by the first digit of the phone's NAI (TS 23.003 19.3.4): `0` = EAP-AKA, `6` = EAP-AKA';
+  anything else is EAP-AKA', as before. It sends the matching EAP-AKA(')-Identity request and challenge, and its SWx MAR asks
+  the HSS for `EAP-AKA` (no network name, no ANID) or `EAP-AKA'`. The MAR of EAP-AKA' carries the access network identity
+  twice: in the ANID AVP (code 1504, TS 29.273 8.2.2.1) and, as before, in SIP-Authentication-Context. `STA_EAP_AKA=off`
+  (`sta_eap_aka` in `aaa.config`) turns type 23 off on STa. SWm is unchanged.
 
 ```
 Phone ── SWu (IKEv2, EAP-AKA, IPsec) ──▶ epdg ── S2b (GTPv2-C, GTP-U) ──▶ core SMF/PGW-C, UPF
@@ -59,7 +65,10 @@ same AAA the S6b registration finds. `AAA_STA` and `STA_ANID` in the site file (
 | `AAA_STA` | `on` | `on`: `{apps, [swm, s6b, swx, sta]}` in `aaa.config`, so the AAA's capabilities answer also names STa. `off`: `{apps, [swm, s6b, swx]}`, as before this release. Advertising STa changes nothing for the other peers: the ePDG reads only the Result-Code of the CEA, and the core's HSS and SMF pick the application they share |
 | `STA_ANID` | `WLAN` | `eap_aka_prime_network_name`: the access network identity in EAP-AKA' on STa. A phone on a trusted WLAN computes with `WLAN` (TS 24.302 6.4.2.4.5), so the AAA must use the same or every STa authentication fails its AT_MAC check. SWm (EAP-AKA, type 23, from the IKEv2 phones) has no network name and does not use it. Change it only for a TWAG that sends another identity |
 
-The same on both nodes of a pair. Other STa settings are in the settings API under the AAA (`diameter.sta_peer_hold_ms`,
+| `STA_EAP_AKA` | `on` | `sta_eap_aka`: `{sta_eap_aka, true}` lets STa run EAP-AKA (type 23) next to EAP-AKA' (type 50), by the NAI's first digit (0 = EAP-AKA, 6 = EAP-AKA', anything else EAP-AKA'). iPhones document EAP types 18 and 23 for Hotspot 2.0, not 50. EAP-AKA needs no network name. `off`: EAP-AKA' only |
+
+The same on both nodes of a pair. A bare IMSI that itself starts with 0 reads as prefix 0, so phones must send the prefix of
+the EAP identity (they do). Other STa settings are in the settings API under the AAA (`diameter.sta_peer_hold_ms`,
 `env.dia_sta_*`).
 
 Peers of the AAA (it only listens; `diameter.peers` stays `[]`):
@@ -76,9 +85,9 @@ with none is refused with 5010) and tells peers apart by Origin-Host. Keep Diame
 the TWAG nodes and nobody else (the network is the access control). The AAA's address is the floating one, so the TWAG
 nodes follow the AAA across a failover.
 
-Known limits: STa authentication uses EAP-AKA'. The AAA sends the HSS an SWx MAR with the scheme `EAP-AKA'` and the
-network name in SIP-Authentication-Context, and expects CK' and IK' back. The core's HSS must support that scheme
-(an HSS that only knows `EAP-AKA` answers 5006 and the phone is rejected). A RAR or ASR to a TWAG goes to the first
+Known limits: for EAP-AKA' on STa the AAA sends the HSS an SWx MAR with the scheme `EAP-AKA'`, the access network identity
+in the ANID AVP and in SIP-Authentication-Context, and expects CK' and IK' back. The core's HSS must support that scheme
+(an HSS that only knows `EAP-AKA` answers 5006 and the phone is rejected); EAP-AKA (type 23) works with such an HSS. A RAR or ASR to a TWAG goes to the first
 connected STa peer.
 
 ## Files

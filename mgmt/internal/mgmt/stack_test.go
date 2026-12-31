@@ -458,7 +458,7 @@ func TestEveryAAAKeyIsCatalogued(t *testing.T) {
 	}
 	// the template's own top-level and lager keys
 	tpl, _ := os.ReadFile(filepath.Join(kitRoot, "deploy", "aaa.config.in"))
-	for _, m := range regexp.MustCompile(`\{(log_root|colored|crash_log|error_logger_redirect|eap_aka_prime_network_name|swm_peer_hold_ms|sta_peer_hold_ms)\b`).FindAllStringSubmatch(string(tpl), -1) {
+	for _, m := range regexp.MustCompile(`\{(log_root|colored|crash_log|error_logger_redirect|eap_aka_prime_network_name|swm_peer_hold_ms|sta_peer_hold_ms|sta_eap_aka)\b`).FindAllStringSubmatch(string(tpl), -1) {
 		if !have[m[1]] {
 			t.Errorf("aaa.config.in writes %s, the catalogue lacks it", m[1])
 		}
@@ -536,15 +536,21 @@ func TestBaselineAAAStaSwitches(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	if base["diameter.sta_eap_aka"] != "true" || !strings.Contains(text, "{sta_eap_aka, true}") {
+		t.Errorf("default sta_eap_aka: %q", base["diameter.sta_eap_aka"])
+	}
 	if base["diameter.apps"] != "swm,s6b,swx,sta" || base["aka.network_name"] != "WLAN" || base["diameter.sta_peer_hold_ms"] != "99000" {
 		t.Errorf("default baseline: apps=%q network_name=%q hold=%q", base["diameter.apps"], base["aka.network_name"], base["diameter.sta_peer_hold_ms"])
 	}
 	if !strings.Contains(text, "{apps, [swm, s6b, swx, sta]}") || strings.Contains(text, "@AAA_APPS@") {
 		t.Errorf("default text:\n%s", text)
 	}
-	base, text, err = st.baseline(kitRoot, with("AAA_STA", "off", "STA_ANID", "wlan.example"))
+	base, text, err = st.baseline(kitRoot, with("AAA_STA", "off", "STA_ANID", "wlan.example", "STA_EAP_AKA", "off"))
 	if err != nil {
 		t.Fatal(err)
+	}
+	if base["diameter.sta_eap_aka"] != "false" || !strings.Contains(text, "{sta_eap_aka, false}") {
+		t.Errorf("STa EAP-AKA off: %q", base["diameter.sta_eap_aka"])
 	}
 	if base["diameter.apps"] != "swm,s6b,swx" || base["aka.network_name"] != "wlan.example" || !strings.Contains(text, "{apps, [swm, s6b, swx]}") {
 		t.Errorf("STa off: apps=%q network_name=%q", base["diameter.apps"], base["aka.network_name"])
@@ -571,6 +577,7 @@ func TestStaSiteKeysAreValidated(t *testing.T) {
 		k, v string
 		ok   bool
 	}{{"AAA_STA", "on", true}, {"AAA_STA", "off", true}, {"AAA_STA", "", true}, {"AAA_STA", "yes", false},
+		{"STA_EAP_AKA", "on", true}, {"STA_EAP_AKA", "off", true}, {"STA_EAP_AKA", "maybe", false},
 		{"STA_ANID", "WLAN", true}, {"STA_ANID", "wlan.mnc001.mcc001.3gppnetwork.org", true}, {"STA_ANID", "WL AN", false}, {"STA_ANID", `WL"AN`, false}} {
 		err := validateValue(fieldByKey[c.k], c.v)
 		if (err == nil) != c.ok {

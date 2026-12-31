@@ -1,0 +1,469 @@
+diff -ruN a3/src/aaa_diameter_sta_cb.erl b/src/aaa_diameter_sta_cb.erl
+--- a3/src/aaa_diameter_sta_cb.erl	2026-12-31 03:39:35.332454894 +0000
++++ b/src/aaa_diameter_sta_cb.erl	2026-12-31 03:37:58.309447095 +0000
+@@ -321,6 +321,7 @@
+ 	iolist_to_binary(["aaa://", AAAServerName]).
+ 
+ aaa_server_name({eap_context, Result, _EapId, _Identity}) -> aaa_server_name(Result);
++aaa_server_name({eap_context, Result, _EapId, _Identity, _Method}) -> aaa_server_name(Result);
+ aaa_server_name({error, #epdg_dia_rc{aaa_server_name = Name}}) -> Name;
+ aaa_server_name(#epdg_dia_rc{aaa_server_name = Name}) -> Name;
+ aaa_server_name(_) -> undefined.
+@@ -339,6 +340,7 @@
+ 	       'EAP-Master-Session-Key' = EapMsk}.
+ 
+ result_code({eap_context, Result, _EapId, _Identity}) -> result_code(Result);
++result_code({eap_context, Result, _EapId, _Identity, _Method}) -> result_code(Result);
+ result_code({eap_payload, ResultCode, _Payload}) -> ResultCode;
+ result_code({ok, _}) -> ?DIAMETER_SUCCESS;
+ result_code(ok) -> ?DIAMETER_SUCCESS;
+@@ -359,10 +361,16 @@
+ is_missing_avp_error(_) -> false.
+ 
+ with_eap_context(Result, EAP, NAI) ->
+-	{eap_context, Result, maps:get(eap_identifier, EAP, 1), eap_identity(EAP, NAI)}.
++	{eap_context, Result, maps:get(eap_identifier, EAP, 1), eap_identity(EAP, NAI), eap_method(EAP)}.
++
++%% EAP-AKA or EAP-AKA' for the phone's EAP payload (aaa_eap_aka:sta_method/1).
++eap_method(EAP) ->
++	aaa_eap_aka:sta_method(maps:get(authorization, EAP, undefined)).
+ 
+ eap_master_session_key({eap_context, Result, _EapId, _Identity}) ->
+ 	eap_master_session_key(Result);
++eap_master_session_key({eap_context, Result, _EapId, _Identity, _Method}) ->
++	eap_master_session_key(Result);
+ eap_master_session_key({ok, #{eap_msk := MSK}}) when is_binary(MSK), byte_size(MSK) =:= 64 ->
+ 	MSK;
+ eap_master_session_key(_) ->
+@@ -376,23 +384,24 @@
+ 		   [conv:imsi(NAI), byte_size(MSK)]).
+ 
+ encode_result_payload({eap_context, Result, EapId, Identity}) ->
+-	encode_result_payload(Result, EapId, Identity);
++	encode_result_payload(Result, EapId, Identity, aka_prime_method());
++encode_result_payload({eap_context, Result, EapId, Identity, Method}) ->
++	encode_result_payload(Result, EapId, Identity, Method);
+ encode_result_payload({eap_payload, _ResultCode, Payload}) ->
+ 	Payload;
+ encode_result_payload(Result) ->
+-	encode_result_payload(Result, 1, undefined).
++	encode_result_payload(Result, 1, undefined, aka_prime_method()).
+ 
+-encode_result_payload({ok, [#epdg_auth_tuple{} = Tuple | _]}, EapId, Identity) ->
+-	Method = aka_prime_method(),
++encode_result_payload({ok, [#epdg_auth_tuple{} = Tuple | _]}, EapId, Identity, Method) ->
+ 	log_aka_prime_challenge(Identity, Method),
+ 	aaa_eap_aka:challenge(Method, next_eap_id(EapId), Identity, Tuple);
+-encode_result_payload({ok, _}, EapId, _Identity) ->
++encode_result_payload({ok, _}, EapId, _Identity, _Method) ->
+ 	encode_eap_success(EapId);
+-encode_result_payload(ok, EapId, _Identity) ->
++encode_result_payload(ok, EapId, _Identity, _Method) ->
+ 	encode_eap_success(EapId);
+-encode_result_payload({error, _}, EapId, _Identity) ->
++encode_result_payload({error, _}, EapId, _Identity, _Method) ->
+ 	encode_eap_failure(EapId);
+-encode_result_payload(_, EapId, _Identity) ->
++encode_result_payload(_, EapId, _Identity, _Method) ->
+ 	encode_eap_failure(EapId).
+ 
+ encode_eap_success(EapId) ->
+@@ -460,13 +469,20 @@
+ 
+ aka_identity_request(#{authorization := <<2, EapId, Len:16/integer-big, 1, _/binary>> = Payload})
+ 		when Len =< byte_size(Payload) ->
+-	{ok, aaa_eap_aka:identity_request(aka_prime, next_eap_id(EapId))};
++	%% EAP-AKA (type 23) for a NAI that starts with 0, EAP-AKA' (type 50) otherwise (6 and the rest)
++	Method = case aaa_eap_aka:sta_method(Payload) of
++		aka -> aka;
++		_ -> aka_prime
++		end,
++	{ok, aaa_eap_aka:identity_request(Method, next_eap_id(EapId))};
+ aka_identity_request(_) ->
+ 	false.
+ 
+ aka_prime_method() ->
+ 	{aka_prime, aaa_eap_aka:aka_prime_network_name()}.
+ 
++log_aka_prime_challenge(Identity, aka) ->
++	lager:info("eap_aka: building challenge imsi=~p access_if=sta auth_scheme=\"EAP-AKA\"~n", [Identity]);
+ log_aka_prime_challenge(Identity, {aka_prime, NetworkName}) ->
+ 	lager:info("eap_aka_prime: building challenge imsi=~p access_if=sta kdf_input=~p auth_scheme=\"EAP-AKA'\"~n",
+ 		   [Identity, NetworkName]),
+@@ -731,4 +747,36 @@
+ 	?assertEqual({"twag-a.example.net", undefined}, peer_identity({ref, Caps([])})),
+ 	?assertEqual({"twag-a.example.net", 9}, peer_identity({ref, Caps(9)})).
+ 
++%% STa offers EAP-AKA (type 23) for a NAI that starts with 0 and EAP-AKA' (type 50) for 6 and the rest.
++sta_identity_der_payload(Nai) ->
++	Len = 5 + byte_size(Nai),
++	<<2, 3, Len:16/integer-big, 1, Nai/binary>>.
++
++sta_identity_request_type_follows_the_nai_prefix_test() ->
++	application:unset_env(vectorcore_aaa, sta_eap_aka),
++	Type = fun(Nai) ->
++		{ok, <<?EAP_CODE_REQUEST, _, _:16, T, 5, _/binary>>} =
++			aka_identity_request(#{authorization => sta_identity_der_payload(Nai)}),
++		T
++	end,
++	?assertEqual(23, Type(<<"0001010123456789@wlan.example">>)),
++	?assertEqual(50, Type(<<"6001010123456789@wlan.example">>)),
++	?assertEqual(50, Type(<<"1001010123456789@wlan.example">>)),
++	application:set_env(vectorcore_aaa, sta_eap_aka, false),
++	try ?assertEqual(50, Type(<<"0001010123456789@wlan.example">>))
++	after application:unset_env(vectorcore_aaa, sta_eap_aka)
++	end.
++
++sta_dea_challenge_type_follows_the_method_of_the_login_test() ->
++	application:unset_env(vectorcore_aaa, sta_eap_aka),
++	Tuple = #epdg_auth_tuple{rand = <<1:128>>, autn = <<2:128>>, res = <<3:64>>, ik = <<4:128>>, ck = <<5:128>>},
++	Nai = "0001010123456789@wlan.example",
++	Dea = fun(Type) ->
++		EAP = #{eap_identifier => 4, authorization => <<2, 4, 8:16/integer-big, Type, 5, 0:16>>},
++		dea_response("s;1", ?DIAMETER_APP_ID_STa, 3, <<"aaa.local">>, <<"local">>,
++			     Nai, with_eap_context({ok, [Tuple]}, EAP, Nai))
++	end,
++	?assertMatch(<<?EAP_CODE_REQUEST, 5, _:16, 23, 1, _/binary>>, (Dea(23))#'DEA'.'EAP-Payload'),
++	?assertMatch(<<?EAP_CODE_REQUEST, 5, _:16, 50, 1, _/binary>>, (Dea(50))#'DEA'.'EAP-Payload').
++
+ -endif.
+diff -ruN a3/src/aaa_diameter_swx.erl b/src/aaa_diameter_swx.erl
+--- a3/src/aaa_diameter_swx.erl	2026-12-31 03:39:33.693697213 +0000
++++ b/src/aaa_diameter_swx.erl	2026-12-31 03:37:58.196633964 +0000
+@@ -50,11 +50,11 @@
+ %% gen_server Function Exports
+ -export([init/1, handle_call/3, handle_cast/2, handle_info/2]).
+ -export([code_change/3, format_status/1]).
+--export([multimedia_auth_request/6, multimedia_auth_request/7]).
++-export([multimedia_auth_request/6, multimedia_auth_request/7, multimedia_auth_request/8]).
+ -export([server_assignment_request/4, server_assignment_request/5]).
+ -export([test/0, test/1]).
+ -ifdef(TEST).
+--export([build_sar/6]).
++-export([build_sar/6, mar_record/10]).
+ -endif.
+ 
+ %% Diameter Application Definitions
+@@ -136,9 +136,13 @@
+     multimedia_auth_request(IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, AuthorizationOpt, []).
+ 
+ multimedia_auth_request(IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, AuthorizationOpt, AuthContextOpt) ->
++    multimedia_auth_request(IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, AuthorizationOpt, AuthContextOpt, []).
++
++% AnidOpt: [] or [AccessNetworkIdentity], the MAR's ANID AVP (TS 29.273 8.2.2.1), for EAP-AKA' on STa.
++multimedia_auth_request(IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, AuthorizationOpt, AuthContextOpt, AnidOpt) ->
+     gen_server:call(?SERVER,
+                           {mar, {IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, AuthorizationOpt,
+-                                 AuthContextOpt}}).
++                                 AuthContextOpt, AnidOpt}}).
+ % APN is optional and should be []
+ server_assignment_request(IMSI, Type, APN, AgentInfoOpt) ->
+     server_assignment_request(IMSI, Type, APN, AgentInfoOpt, #{}).
+@@ -156,7 +160,9 @@
+ handle_call(Request, From, State) ->
+     aaa_log:guard(fun() -> do_handle_call(Request, From, State) end).
+ 
+-do_handle_call({mar, {IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, AuthorizationOpt, AuthContextOpt}}, {Pid, _Tag} = _From, State) ->
++do_handle_call({mar, {IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, AuthorizationOpt, AuthContextOpt}}, From, State) ->
++    do_handle_call({mar, {IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, AuthorizationOpt, AuthContextOpt, []}}, From, State);
++do_handle_call({mar, {IMSI, RAT, NumAuthItems, AuthScheme, PdpTypeNr, AuthorizationOpt, AuthContextOpt, AnidOpt}}, {Pid, _Tag} = _From, State) ->
+     SessionId = diameter:session_id(application:get_env(?ENV_APP_NAME, origin_host, ?ENV_DEFAULT_ORIG_HOST)),
+     % RFC 4005 6.11.1 Framed-IP-Address AVP:
+     % "0xFFFFFFFE indicates that the NAS should select an address for the user
+@@ -181,22 +187,7 @@
+     end,
+     lager:debug("Swx MAR: IMSI=~p AuthScheme=~p AuthContextOpt=~p IPv4Opt=~p IPv6Opt=~p~n",
+                 [IMSI, AuthScheme, AuthContextOpt, IPv4Opt, IPv6Opt]),
+-    MAR = #'MAR'{'Vendor-Specific-Application-Id' = #'Vendor-Specific-Application-Id'{
+-                    'Vendor-Id'           = ?VENDOR_ID_3GPP,
+-                    'Auth-Application-Id' = [?DIAMETER_APP_ID_SWX]},
+-                 'Session-Id' = SessionId,
+-                 'User-Name' = IMSI,
+-                 'Auth-Session-State' = 1,
+-                 'SIP-Auth-Data-Item' = #'SIP-Auth-Data-Item'{
+-                    'SIP-Authentication-Scheme' = [AuthScheme],
+-                    'SIP-Authorization' = AuthorizationOpt,
+-                    'SIP-Authentication-Context' = AuthContextOpt,
+-                    'Framed-IP-Address' = IPv4Opt,
+-                    'Framed-IPv6-Prefix' = IPv6Opt
+-                 },
+-                 'SIP-Number-Auth-Items' = NumAuthItems,
+-                 'RAT-Type' = RAT
+-                },
++    MAR = mar_record(SessionId, IMSI, RAT, NumAuthItems, AuthScheme, AuthorizationOpt, AuthContextOpt, AnidOpt, IPv4Opt, IPv6Opt),
+     lager:debug("Swx Tx MAR: ~p~n", [aaa_log:safe(MAR)]),
+     Ret = diameter_call(MAR, Pid, State),
+     case Ret of
+@@ -220,6 +211,26 @@
+             {reply, {error, Err}, State}
+     end.
+ 
++%% The MAR; ANID is [] or [AccessNetworkIdentity].
++mar_record(SessionId, IMSI, RAT, NumAuthItems, AuthScheme, AuthorizationOpt, AuthContextOpt, AnidOpt, IPv4Opt, IPv6Opt) ->
++    #'MAR'{'Vendor-Specific-Application-Id' = #'Vendor-Specific-Application-Id'{
++                    'Vendor-Id'           = ?VENDOR_ID_3GPP,
++                    'Auth-Application-Id' = [?DIAMETER_APP_ID_SWX]},
++                 'Session-Id' = SessionId,
++                 'User-Name' = IMSI,
++                 'Auth-Session-State' = 1,
++                 'SIP-Auth-Data-Item' = #'SIP-Auth-Data-Item'{
++                    'SIP-Authentication-Scheme' = [AuthScheme],
++                    'SIP-Authorization' = AuthorizationOpt,
++                    'SIP-Authentication-Context' = AuthContextOpt,
++                    'Framed-IP-Address' = IPv4Opt,
++                    'Framed-IPv6-Prefix' = IPv6Opt
++                 },
++                 'SIP-Number-Auth-Items' = NumAuthItems,
++                 'RAT-Type' = RAT,
++                 'ANID' = AnidOpt
++                }.
++
+ %% @callback gen_server
+ handle_cast(Request, State) ->
+     aaa_log:guard(fun() -> do_handle_cast(Request, State) end).
+diff -ruN a3/src/aaa_diameter_swx_tests.erl b/src/aaa_diameter_swx_tests.erl
+--- a3/src/aaa_diameter_swx_tests.erl	2026-12-31 03:39:33.693974047 +0000
++++ b/src/aaa_diameter_swx_tests.erl	2026-12-31 03:38:48.022805082 +0000
+@@ -294,3 +294,20 @@
+                  'Non-3GPP-User-Data' = N3UA},
+     aaa_diameter_swx_cb:handle_answer(#diameter_packet{msg = SAA, errors = []}, sar(1), svc, peer, Fsm),
+     ?assertEqual({rx_swx_saa, {ok, 1, #{non_3gpp_user_data => N3UA}}}, expect_fsm_call()).
++
++%% The MAR of EAP-AKA' on STa carries the ANID AVP (TS 29.273 8.2.2.1) next to the SIP-Authentication-Context;
++%% the MAR of EAP-AKA (SWm, or STa with type 23) carries none.
++mar_with_anid_test() ->
++    Anid = aaa_diameter_swx:mar_record("s;1", "001010123456789", 1, 1, "EAP-AKA'", [], [<<"WLAN">>], [<<"WLAN">>], [], []),
++    ?assertEqual([<<"WLAN">>], Anid#'MAR'.'ANID'),
++    ?assertEqual([<<"WLAN">>], (Anid#'MAR'.'SIP-Auth-Data-Item')#'SIP-Auth-Data-Item'.'SIP-Authentication-Context'),
++    Plain = aaa_diameter_swx:mar_record("s;1", "001010123456789", 1, 1, "EAP-AKA", [], [], [], [], []),
++    ?assertEqual([], Plain#'MAR'.'ANID'),
++    %% it encodes with AVP code 1504 for the 3GPP vendor
++    Hdr = #diameter_header{version = 1, end_to_end_id = 1, hop_by_hop_id = 1},
++    Msg = Anid#'MAR'{'Origin-Host' = "o", 'Origin-Realm' = "r", 'Destination-Realm' = "d",
++                     'Vendor-Specific-Application-Id' = #'Vendor-Specific-Application-Id'{
++                        'Vendor-Id' = 10415, 'Auth-Application-Id' = [16777265]}},
++    Enc = diameter_codec:encode(diameter_3gpp_ts29_273_swx, #{ordered_encode => true},
++                                #diameter_packet{header = Hdr, msg = Msg}),
++    ?assertNotEqual(nomatch, binary:match(Enc#diameter_packet.bin, <<1504:32, 16#C0, 0, 0, 16, 10415:32, "WLAN">>)).
+diff -ruN a3/src/aaa_eap_aka.erl b/src/aaa_eap_aka.erl
+--- a3/src/aaa_eap_aka.erl	2026-12-31 03:39:33.694052654 +0000
++++ b/src/aaa_eap_aka.erl	2026-12-31 03:38:48.179017589 +0000
+@@ -9,7 +9,7 @@
+ -export([challenge/3, challenge/4, identity_request/1, identity_request/2,
+ 	 response_identity/1, terminal_failure/1, verify_challenge_response/3,
+ 	 verify_challenge_response/4, verify_challenge_response_details/4,
+-	 notification_response_details/1, aka_prime_network_name/0,
++	 notification_response_details/1, aka_prime_network_name/0, sta_method/1, sta_eap_aka/0,
+ 	 synchronization_failure_auts/1]).
+ 
+ -define(EAP_CODE_REQUEST, 1).
+@@ -282,6 +282,36 @@
+ mac_128({aka_prime, _NetworkName}, KAut, Data) ->
+ 	binary:part(crypto:mac(hmac, sha256, KAut, Data), 0, 16).
+ 
++%% The EAP method of an STa login (a TWAG relays the phone's EAP): EAP-AKA (type 23) or
++%% EAP-AKA' (type 50). The first exchange, the EAP-Response/Identity, decides by the
++%% leading digit of the NAI (TS 23.003 19.3.4: 0 = EAP-AKA, 6 = EAP-AKA'); the rest
++%% follows the type of the phone's own EAP-AKA(') response. EAP-AKA only when sta_eap_aka
++%% allows it (default true); anything unrecognised is EAP-AKA' (the method of STa so far).
++%% Returns aka | {aka_prime, NetworkName}.
++sta_method(<<?EAP_CODE_RESPONSE, _Id, Len:16/integer-big, 1, Identity/binary>> = Payload)
++		when Len >= 5, Len =< byte_size(Payload) ->
++	case binary:part(Identity, 0, Len - 5) of
++	<<$0, _/binary>> -> sta_aka_or_prime();
++	_ -> sta_prime()
++	end;
++sta_method(<<?EAP_CODE_RESPONSE, _Id, _Len:16/integer-big, ?EAP_TYPE_AKA, _/binary>>) ->
++	sta_aka_or_prime();
++sta_method(_) ->
++	sta_prime().
++
++sta_aka_or_prime() ->
++	case sta_eap_aka() of
++	true -> aka;
++	false -> sta_prime()
++	end.
++
++sta_prime() ->
++	{aka_prime, aka_prime_network_name()}.
++
++%% sta_eap_aka: false = STa offers EAP-AKA' only.
++sta_eap_aka() ->
++	application:get_env(vectorcore_aaa, sta_eap_aka, true) =/= false.
++
+ aka_prime_network_name() ->
+ 	identity_binary(application:get_env(vectorcore_aaa, eap_aka_prime_network_name,
+ 					    "wlan.mnc435.mcc311.3gppnetwork.org")).
+@@ -884,4 +914,54 @@
+ 		   Identity/binary, Pad/binary>>,
+ 	?assertEqual(Identity, response_identity(Packet)).
+ 
++
++%% STa: EAP-AKA or EAP-AKA' by the first digit of the NAI and by the type of the phone's response.
++sta_identity_response(Nai) ->
++	Len = 5 + byte_size(Nai),
++	<<?EAP_CODE_RESPONSE, 3, Len:16/integer-big, 1, Nai/binary>>.
++
++sta_method_follows_the_nai_prefix_test() ->
++	application:unset_env(vectorcore_aaa, sta_eap_aka),
++	application:set_env(vectorcore_aaa, eap_aka_prime_network_name, "WLAN"),
++	Prime = {aka_prime, <<"WLAN">>},
++	try
++		?assertEqual(aka, sta_method(sta_identity_response(<<"0001010123456789@wlan.example">>))),
++		?assertEqual(Prime, sta_method(sta_identity_response(<<"6001010123456789@wlan.example">>))),
++		%% no known prefix: EAP-AKA' as before
++		?assertEqual(Prime, sta_method(sta_identity_response(<<"1001010123456789@wlan.example">>))),
++		%% (a bare IMSI that itself starts with 0 reads as prefix 0: phones send the prefix)
++		?assertEqual(Prime, sta_method(sta_identity_response(<<>>))),
++		?assertEqual(Prime, sta_method(undefined)),
++		?assertEqual(Prime, sta_method([]))
++	after
++		application:unset_env(vectorcore_aaa, eap_aka_prime_network_name)
++	end.
++
++sta_method_follows_the_type_of_the_response_test() ->
++	application:unset_env(vectorcore_aaa, sta_eap_aka),
++	Aka = <<?EAP_CODE_RESPONSE, 4, 8:16/integer-big, ?EAP_TYPE_AKA, ?EAP_AKA_SUBTYPE_CHALLENGE, 0:16>>,
++	Prime = <<?EAP_CODE_RESPONSE, 4, 8:16/integer-big, ?EAP_TYPE_AKA_PRIME, ?EAP_AKA_SUBTYPE_CHALLENGE, 0:16>>,
++	?assertEqual(aka, sta_method(Aka)),
++	?assertMatch({aka_prime, _}, sta_method(Prime)).
++
++sta_eap_aka_off_offers_only_aka_prime_test() ->
++	application:set_env(vectorcore_aaa, sta_eap_aka, false),
++	try
++		?assertMatch({aka_prime, _}, sta_method(sta_identity_response(<<"0001010123456789@wlan.example">>))),
++		?assertMatch({aka_prime, _}, sta_method(<<?EAP_CODE_RESPONSE, 4, 8:16/integer-big, ?EAP_TYPE_AKA, 1, 0:16>>)),
++		?assertEqual(false, sta_eap_aka())
++	after
++		application:unset_env(vectorcore_aaa, sta_eap_aka)
++	end,
++	?assertEqual(true, sta_eap_aka()).
++
++%% An EAP-AKA challenge on STa is type 23 without AT_KDF and AT_KDF_INPUT; an EAP-AKA' one is type 50 with them.
++sta_challenge_types_test() ->
++	Tuple = #epdg_auth_tuple{rand = <<1:128>>, autn = <<2:128>>, res = <<3:64>>, ik = <<4:128>>, ck = <<5:128>>},
++	Aka = challenge(aka, 7, <<"0001010123456789@wlan.example">>, Tuple),
++	Prime = challenge({aka_prime, <<"WLAN">>}, 7, <<"6001010123456789@wlan.example">>, Tuple),
++	?assertMatch(<<?EAP_CODE_REQUEST, 7, _:16, ?EAP_TYPE_AKA, ?EAP_AKA_SUBTYPE_CHALLENGE, _/binary>>, Aka),
++	?assertMatch(<<?EAP_CODE_REQUEST, 7, _:16, ?EAP_TYPE_AKA_PRIME, ?EAP_AKA_SUBTYPE_CHALLENGE, _/binary>>, Prime),
++	?assertEqual(nomatch, binary:match(Aka, <<"WLAN">>)),
++	?assertNotEqual(nomatch, binary:match(Prime, <<"WLAN">>)).
+ -endif.
+diff -ruN a3/src/aaa_log.erl b/src/aaa_log.erl
+--- a3/src/aaa_log.erl	2026-12-31 03:39:33.694468141 +0000
++++ b/src/aaa_log.erl	2026-12-31 03:35:08.424402242 +0000
+@@ -41,6 +41,8 @@
+ %% SWx MAR with RAND and AUTS
+ safe({mar, {Imsi, Rat, NumItems, Scheme, PdpType, Authorization, Context}}) ->
+ 	{mar, {Imsi, Rat, NumItems, Scheme, PdpType, redact(Authorization), Context}};
++safe({mar, {Imsi, Rat, NumItems, Scheme, PdpType, Authorization, Context, Anid}}) ->
++	{mar, {Imsi, Rat, NumItems, Scheme, PdpType, redact(Authorization), Context, Anid}};
+ safe(Map) when is_map(Map) ->
+ 	maps:map(fun(Key, Value) ->
+ 			case lists:member(Key, ?SECRET_KEYS) of
+diff -ruN a3/src/aaa_ue_fsm.erl b/src/aaa_ue_fsm.erl
+--- a3/src/aaa_ue_fsm.erl	2026-12-31 03:39:35.334097454 +0000
++++ b/src/aaa_ue_fsm.erl	2026-12-31 03:35:56.350121971 +0000
+@@ -724,6 +724,13 @@
+ access_auth_method(_) ->
+         aka.
+ 
++%% The method of the login with the EAP payload the phone sent: on STa EAP-AKA or
++%% EAP-AKA' by the NAI and by the type of its response (aaa_eap_aka:sta_method/1).
++access_auth_method(sta, Authorization) when is_binary(Authorization) ->
++        aaa_eap_aka:sta_method(Authorization);
++access_auth_method(AccessIf, _Authorization) ->
++        access_auth_method(AccessIf).
++
+ swx_auth_scheme(sta) ->
+         "EAP-AKA'";
+ swx_auth_scheme(_) ->
+@@ -753,6 +760,16 @@
+ swx_auth_context(_) ->
+         [].
+ 
++%% The SWx MAR of a login: {SIP-Authentication-Scheme, SIP-Authentication-Context, ANID}.
++%% EAP-AKA' on STa names the access network identity twice (TS 29.273 8.2.2.1: the ANID
++%% AVP; the context as before); EAP-AKA, on SWm and STa, has neither.
++swx_mar_method(sta, aka) ->
++        {"EAP-AKA", [], []};
++swx_mar_method(sta, {aka_prime, NetworkName}) ->
++        {"EAP-AKA'", [NetworkName], [NetworkName]};
++swx_mar_method(AccessIf, _Method) ->
++        {swx_auth_scheme(AccessIf), swx_auth_context(AccessIf), []}.
++
+ aka_prime_network_name() ->
+         aaa_eap_aka:aka_prime_network_name().
+ 
+@@ -921,7 +938,7 @@
+ 		when Tuple =/= undefined ->
+ 	Authorization = maps:get(authorization, EAP),
+ 	Identity = access_auth_identity(AuthIdentity, EAP, NAI),
+-	Method = access_auth_method(AccessIf),
++	Method = access_auth_method(AccessIf, Authorization),
+ 	Validation = aaa_eap_aka:verify_challenge_response_details(Method, Authorization, Identity, Tuple),
+ 	log_eap_aka_challenge_response_validation(Data, AccessIf, Validation),
+ 	case maps:get(valid, Validation, false) of
+@@ -1031,10 +1048,12 @@
+ 	                                  access_auth_final = is_eap_aka_challenge_response(Authorization)},
+ 	        case swx_sip_authorization(Authorization, Data) of
+ 	        {ok, SipAuthorization} ->
++	                {MarScheme, MarContext, MarAnid} =
++	                        swx_mar_method(AccessIf, access_auth_method(AccessIf, Authorization)),
+ 	                case aaa_diameter_swx:multimedia_auth_request(Data#ue_fsm_data.imsi, 1, 1,
+-	                                                              swx_auth_scheme(AccessIf),
++	                                                              MarScheme,
+ 	                                                              PdpTypeNr, SipAuthorization,
+-	                                                              swx_auth_context(AccessIf)) of
++	                                                              MarContext, MarAnid) of
+ 	                ok -> {next_state, state_wait_swx_maa, Data1, [{reply,From,ok}]};
+ 	                {error, Err} -> login_failed(Data1, [{reply,From,{error, Err}}])
+ 	                end;
+@@ -3708,4 +3727,47 @@
+                 end
+         end).
+ 
++
++%% STa: EAP-AKA' asks the HSS for EAP-AKA' and names the access network identity twice (the ANID AVP and
++%% the context); EAP-AKA (NAI prefix 0, type 23) asks for EAP-AKA with neither.
++sta_identity_response(Nai) ->
++        Len = 5 + byte_size(Nai),
++        <<2, 3, Len:16/integer-big, 1, Nai/binary>>.
++
++sta_aka_response() -> <<2, 4, 8:16/integer-big, 23, 5, 0:16>>.
++sta_aka_prime_response() -> <<2, 4, 8:16/integer-big, 50, 5, 0:16>>.
++
++sta_mar_for_eap_aka_prime_has_scheme_context_and_anid_test() ->
++        application:set_env(vectorcore_aaa, eap_aka_prime_network_name, "WLAN"),
++        application:unset_env(vectorcore_aaa, sta_eap_aka),
++        try
++                Method = access_auth_method(sta, sta_aka_prime_response()),
++                ?assertEqual({aka_prime, <<"WLAN">>}, Method),
++                ?assertEqual({"EAP-AKA'", [<<"WLAN">>], [<<"WLAN">>]}, swx_mar_method(sta, Method)),
++                %% the NAI prefix 6 of the first exchange gives the same method
++                ?assertEqual(Method, access_auth_method(sta, sta_identity_response(<<"6001010123456789@wlan.example">>)))
++        after
++                application:unset_env(vectorcore_aaa, eap_aka_prime_network_name)
++        end.
++
++sta_mar_for_eap_aka_has_neither_context_nor_anid_test() ->
++        application:unset_env(vectorcore_aaa, sta_eap_aka),
++        Method = access_auth_method(sta, sta_aka_response()),
++        ?assertEqual(aka, Method),
++        ?assertEqual({"EAP-AKA", [], []}, swx_mar_method(sta, Method)),
++        ?assertEqual(aka, access_auth_method(sta, sta_identity_response(<<"0001010123456789@wlan.example">>))).
++
++sta_mar_with_eap_aka_off_is_always_eap_aka_prime_test() ->
++        application:set_env(vectorcore_aaa, sta_eap_aka, false),
++        try
++                ?assertMatch({aka_prime, _}, access_auth_method(sta, sta_aka_response()))
++        after
++                application:unset_env(vectorcore_aaa, sta_eap_aka)
++        end.
++
++swm_mar_is_not_changed_by_the_sta_methods_test() ->
++        ?assertEqual(aka, access_auth_method(swm, sta_aka_prime_response())),
++        ?assertEqual({"EAP-AKA", [], []}, swx_mar_method(swm, aka)),
++        %% anything but a binary payload keeps the old STa method
++        ?assertMatch({aka_prime, _}, access_auth_method(sta, [])).
+ -endif.

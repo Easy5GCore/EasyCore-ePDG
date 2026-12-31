@@ -209,6 +209,7 @@ var aaaBase = []SField{
 	fi("diameter.watchdog_suspect", "Diameter Timers", "Watchdog Suspect Count", "Missed answers that make a peer suspect (RFC 3539 suspect).", "1", 1, 100).at(aaaT("watchdog_config", `\{suspect,\s*([0-9]+)\}`)),
 	fi("diameter.swm_peer_hold_ms", "Diameter Timers", "SWm Peer Hold (ms)", "How long an ePDG may stay disconnected before the AAA ends its SWm sessions (the last one of a user also deregisters it at the HSS). An ePDG that reconnects with a new Origin-State-Id (it restarted) has its sessions ended at once; one that comes back inside the hold with the same one keeps them. 99000 is the HA failover time (peer lost 3 s, confirm 6 s, promotion deadline 90 s); 0 ends them only on a restart.", "99000", 0, 86400000).at(aaaV("swm_peer_hold_ms")),
 	fi("diameter.sta_peer_hold_ms", "Diameter Timers", "STa Peer Hold (ms)", "How long a TWAG may stay disconnected before the AAA ends its STa sessions (the last one of a user also deregisters it at the HSS). A TWAG that reconnects with a new Origin-State-Id (it restarted) has its sessions ended at once; one that comes back inside the hold with the same one keeps them. 99000 is the HA failover time like the SWm hold; 0 ends them only on a restart.", "99000", 0, 86400000).at(aaaV("sta_peer_hold_ms")),
+	fb("diameter.sta_eap_aka", "EAP-AKA And AKA'", "STa Offers EAP-AKA", "STa also runs EAP-AKA (type 23) next to EAP-AKA' (type 50), chosen by the first digit of the phone's NAI: 0 = EAP-AKA, 6 = EAP-AKA' (anything else is EAP-AKA'). iPhones document EAP types 18 and 23 for Hotspot 2.0, not 50. EAP-AKA asks the HSS for EAP-AKA and needs no network name. false: EAP-AKA' only. The kit sets it from the site file's STA_EAP_AKA.", "true").at(aaaV("sta_eap_aka")),
 	ft("aka.network_name", "EAP-AKA And AKA'", "AKA' Network Name", "The access network identity in EAP-AKA' on STa: WLAN for a trusted WLAN (TS 24.302 6.4.2.4.5; the kit sets it from the site file's STA_ANID). It enters the key derivation: the phone and the TWAG must use the same. SWm (EAP-AKA) does not use it.", "").req().at(aaaQ("eap_aka_prime_network_name")),
 	fe("logging.console_level", "Logging", "Console Log Level", "Level of the AAA's console log (docker logs).", "info", logLevels...).at(aaaT("lager_console_backend", `\{level,\s*([a-z]+)\}`)),
 	fe("logging.file_level", "Logging", "File Log Level", "Level of console.log.", "info", logLevels...).at(aaaT(`"console.log"`, `\{level,\s*([a-z]+)\}`)),
@@ -443,6 +444,10 @@ func renderTemplate(tmpl string, site map[string]string) string {
 		vals[k] = v
 	}
 	vals["AAA_APPS"], vals["STA_ANID"] = "swm, s6b, swx", orStr(site["STA_ANID"], "WLAN")
+	vals["STA_EAP_AKA_BOOL"] = "true"
+	if site["STA_EAP_AKA"] == "off" {
+		vals["STA_EAP_AKA_BOOL"] = "false"
+	}
 	if site["AAA_STA"] != "off" {
 		vals["AAA_APPS"] += ", sta"
 	}

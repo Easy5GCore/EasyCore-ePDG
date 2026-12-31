@@ -36,6 +36,10 @@ c=$(aaa STA_ANID=wlan.mnc001.mcc001.3gppnetwork.org)
 grep -q '{eap_aka_prime_network_name, "wlan.mnc001.mcc001.3gppnetwork.org"}' <<<"$c" || fail "STA_ANID: $(grep network_name <<<"$c")"
 # everything else of the file is the same with STa off
 diff <(grep -v 'apps' <<<"$a") <(grep -v 'apps' <<<"$b") >/dev/null || fail "AAA_STA changes more than the application list"
+grep -q '{sta_eap_aka, true}' <<<"$a" || fail "default sta_eap_aka: $(grep sta_eap_aka <<<"$a")"
+d=$(aaa STA_EAP_AKA=off)
+grep -q '{sta_eap_aka, false}' <<<"$d" || fail "STA_EAP_AKA=off: $(grep sta_eap_aka <<<"$d")"
+refused "STA_EAP_AKA=maybe" STA_EAP_AKA=maybe
 refused "AAA_STA=maybe" AAA_STA=maybe
 refused "STA_ANID with a quote" 'STA_ANID=WL"AN'
 refused "STA_ANID with a space" 'STA_ANID=WL AN'
