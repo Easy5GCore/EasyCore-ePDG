@@ -322,9 +322,7 @@ func TestRestartControllerRefusesTheActiveNode(t *testing.T) {
 		t.Fatalf("job %+v calls %+v", j, e.run.calls)
 	}
 	// still stale after the restart: the job fails once the wait is over
-	old := controllerSettle
-	controllerSettle = 50 * time.Millisecond
-	defer func() { controllerSettle = old }()
+	e.s.ctlSettle, e.s.ctlPoll = 50*time.Millisecond, 10*time.Millisecond
 	e.run.answer["readlink /proc/4242/exe"] = "/usr/local/bin/easycore-ha (deleted)\n"
 	c, b = e.do(t, "POST", "/api/v1/ha/restart-controller", tok, nil)
 	if j := waitJob(t, e, tok, jobOf(t, b)); c != 202 || j.State != JobFailed || !strings.Contains(j.Error, "still not current") {
@@ -458,14 +456,14 @@ func (f *fakeRunner) count(sub string) int {
 }
 
 func staleController(e *env, role string, stale bool) {
-	e.run.answer["easycore-ha status -json"] = `{"node":"b","role":"` + role + `"}`
-	e.run.answer["easycore-ha version"] = "easycore-ha v0.5.6\n"
-	e.run.answer["systemctl show -p MainPID"] = "4242\n"
+	e.run.set("easycore-ha status -json", `{"node":"b","role":"`+role+`"}`)
+	e.run.set("easycore-ha version", "easycore-ha v0.5.6\n")
+	e.run.set("systemctl show -p MainPID", "4242\n")
 	exe := "/usr/local/bin/easycore-ha"
 	if stale {
 		exe += " (deleted)"
 	}
-	e.run.answer["readlink /proc/4242/exe"] = exe + "\n"
+	e.run.set("readlink /proc/4242/exe", exe+"\n")
 }
 
 func TestControllerStateIsReported(t *testing.T) {
@@ -493,10 +491,8 @@ func TestControllerStateIsReported(t *testing.T) {
 }
 
 func TestStaleControllerRestartsOnlyOnAStandby(t *testing.T) {
-	old := controllerSettle
-	controllerSettle = 50 * time.Millisecond // the fake never becomes current
-	defer func() { controllerSettle = old }()
 	e := newEnv(t)
+	e.s.ctlSettle, e.s.ctlPoll = 50*time.Millisecond, 10*time.Millisecond // the fake never becomes current
 	ctx := context.Background()
 	// the active node is never restarted, however often the check runs
 	staleController(e, "active", true)
@@ -506,9 +502,9 @@ func TestStaleControllerRestartsOnlyOnAStandby(t *testing.T) {
 	staleController(e, "standby", false)
 	e.s.reconcileController(ctx)
 	// an unpaired node (no controller answer) is left alone
-	e.run.answer["easycore-ha status -json"] = ""
+	e.run.set("easycore-ha status -json", "")
 	staleController(e, "standby", true)
-	e.run.answer["easycore-ha status -json"] = ""
+	e.run.set("easycore-ha status -json", "")
 	e.s.reconcileController(ctx)
 	time.Sleep(100 * time.Millisecond)
 	if n := e.run.count("systemctl restart easycore-ha.service"); n != 0 {
@@ -534,8 +530,8 @@ func TestStaleControllerRestartsOnlyOnAStandby(t *testing.T) {
 	staleController(e, "active", true)
 	e.s.reconcileController(ctx)
 	staleController(e, "standby", true)
-	e.run.answer["systemctl show -p MainPID"] = "5151\n"
-	e.run.answer["readlink /proc/5151/exe"] = "/usr/local/bin/easycore-ha (deleted)\n"
+	e.run.set("systemctl show -p MainPID", "5151\n")
+	e.run.set("readlink /proc/5151/exe", "/usr/local/bin/easycore-ha (deleted)\n")
 	e.s.reconcileController(ctx)
 	deadline = time.Now().Add(3 * time.Second)
 	for e.run.count("systemctl restart easycore-ha.service") < 2 && time.Now().Before(deadline) {

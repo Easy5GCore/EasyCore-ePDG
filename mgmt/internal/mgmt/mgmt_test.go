@@ -51,19 +51,32 @@ func (f *fakeRunner) Run(ctx context.Context, c Cmd) (Result, error) {
 			return Result{Output: q[0]}, nil
 		}
 	}
-	f.mu.Unlock()
+	var out string
+	var found, failed bool
 	for p, o := range f.answer {
 		if strings.HasPrefix(key, p) {
-			if c.Out != nil {
-				_, _ = io.WriteString(c.Out, o)
-			}
-			if f.fail[p] {
-				return Result{Output: o, ExitCode: 1}, os.ErrInvalid
-			}
-			return Result{Output: o}, nil
+			out, found, failed = o, true, f.fail[p]
+			break
 		}
 	}
-	return Result{}, nil
+	f.mu.Unlock()
+	if !found {
+		return Result{}, nil
+	}
+	if c.Out != nil {
+		_, _ = io.WriteString(c.Out, out)
+	}
+	if failed {
+		return Result{Output: out, ExitCode: 1}, os.ErrInvalid
+	}
+	return Result{Output: out}, nil
+}
+
+// set changes an answer while jobs may be running.
+func (f *fakeRunner) set(prefix, out string) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.answer[prefix] = out
 }
 
 func (f *fakeRunner) ran(sub string) bool {
